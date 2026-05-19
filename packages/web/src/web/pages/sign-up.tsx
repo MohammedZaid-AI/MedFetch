@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { Link, useLocation } from "wouter";
+import { Link, useLocation, useSearch } from "wouter";
 import { authClient, captureToken } from "../lib/auth";
 import { ArrowRight, Eye, EyeOff } from "lucide-react";
 
 export default function SignUpPage() {
   const [, navigate] = useLocation();
+  const search = useSearch();
+  const redirectTo = new URLSearchParams(search).get("redirect") ?? "/dashboard";
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -22,7 +24,7 @@ export default function SignUpPage() {
         setError(res.error.message ?? "Failed to create account.");
       } else {
         if (res.data) captureToken({ response: new Response() });
-        navigate("/dashboard");
+        navigate(redirectTo);
       }
     } catch {
       setError("Something went wrong. Please try again.");

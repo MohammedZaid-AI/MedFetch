@@ -402,6 +402,11 @@ export default function LandingPage() {
             ))}
           </div>
           <p style={{ fontSize: 12, color: 'rgba(255,255,255,0.3)', fontWeight: 500 }}>© 2025 MedFetch</p>
+          <a href="/partner" style={{ fontSize: 12, color: 'rgba(255,255,255,0.35)', fontWeight: 600, textDecoration: 'none', borderBottom: '1px solid rgba(255,255,255,0.15)', paddingBottom: 1, transition: 'color 0.12s' }}
+            onMouseOver={e => (e.currentTarget as HTMLElement).style.color = 'rgba(255,255,255,0.7)'}
+            onMouseOut={e => (e.currentTarget as HTMLElement).style.color = 'rgba(255,255,255,0.35)'}>
+            Are you a pharmacy owner? →
+          </a>
         </div>
       </footer>
 

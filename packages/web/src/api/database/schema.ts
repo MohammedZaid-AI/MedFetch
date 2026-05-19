@@ -60,3 +60,43 @@ export const savingsHistory = sqliteTable("savings_history", {
   pharmacyName: text("pharmacy_name"),
   createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
 });
+
+// ─── Partner Portal Tables ──────────────────────────────────────────────────
+
+export const partnerPharmacies = sqliteTable("partner_pharmacies", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ownerEmail: text("owner_email").notNull().unique(),
+  ownerName: text("owner_name").notNull(),
+  passwordHash: text("password_hash").notNull(),
+  pharmacyName: text("pharmacy_name").notNull(),
+  pharmacyType: text("pharmacy_type").default("retail"),
+  address: text("address").notNull(),
+  phone: text("phone"),
+  lat: real("lat"),
+  lng: real("lng"),
+  openTime: text("open_time").default("09:00"),
+  closeTime: text("close_time").default("21:00"),
+  openDays: text("open_days").default("Mon-Sat"),
+  logo: text("logo").default("generic"),
+  rating: real("rating").default(4.0),
+  isVerified: integer("is_verified", { mode: "boolean" }).default(false),
+  isActive: integer("is_active", { mode: "boolean" }).default(true),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+export const partnerInventory = sqliteTable("partner_inventory", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  pharmacyId: integer("pharmacy_id").notNull(),
+  medicineName: text("medicine_name").notNull(),
+  genericName: text("generic_name"),
+  dosage: text("dosage"),
+  category: text("category"),
+  mrp: real("mrp").notNull(),
+  sellingPrice: real("selling_price").notNull(),
+  stock: integer("stock").default(0),
+  minStockAlert: integer("min_stock_alert").default(10),
+  expiryDate: text("expiry_date"),
+  availability: integer("availability", { mode: "boolean" }).default(true),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});

@@ -1,5 +1,11 @@
 import { db } from "./database";
 import * as schema from "./database/schema";
+import { eq } from "drizzle-orm";
+import { createHash } from "crypto";
+
+function hashPassword(pw: string) {
+  return createHash("sha256").update(pw + "medfetch_salt").digest("hex");
+}
 
 const medicines = [
   // Painkillers
@@ -46,6 +52,46 @@ const pharmacies = [
   { name: "Tata 1mg", lat: 28.6300, lng: 77.2100, address: "Online / Pan India", phone: "+91-9876543213", type: "online", rating: 4.6, openNow: true, logo: "tata1mg" },
   { name: "Local Pharmacy", lat: 28.6150, lng: 77.2080, address: "Near You, New Delhi", phone: "+91-9876543214", type: "retail", rating: 4.0, openNow: true, logo: "local" },
 ];
+
+export async function seedPartnerDemo() {
+  try {
+    const existing = await db.select().from(schema.partnerPharmacies)
+      .where(eq(schema.partnerPharmacies.ownerEmail, "demo@pharmacy.com"))
+      .limit(1);
+    if (existing.length > 0) return;
+
+    const [partner] = await db.insert(schema.partnerPharmacies).values({
+      ownerEmail: "demo@pharmacy.com",
+      ownerName: "Demo Owner",
+      passwordHash: hashPassword("demo123"),
+      pharmacyName: "MedFetch Demo Pharmacy",
+      pharmacyType: "retail",
+      address: "12 MG Road, Bangalore, Karnataka 560001",
+      phone: "+91-9876543210",
+      lat: 12.9716,
+      lng: 77.5946,
+      openTime: "09:00",
+      closeTime: "21:00",
+      openDays: "Mon,Tue,Wed,Thu,Fri,Sat",
+      isVerified: true,
+    }).returning();
+
+    await db.insert(schema.partnerInventory).values([
+      { pharmacyId: partner.id, medicineName: "Paracetamol 500mg", genericName: "Paracetamol 500mg", dosage: "500mg", category: "Painkiller", mrp: 35, sellingPrice: 30, stock: 150, availability: true },
+      { pharmacyId: partner.id, medicineName: "Dolo 650mg", genericName: "Paracetamol 650mg", dosage: "650mg", category: "Painkiller", mrp: 32, sellingPrice: 28, stock: 80, availability: true },
+      { pharmacyId: partner.id, medicineName: "Augmentin 625mg", genericName: "Amoxicillin+Clavulanic Acid", dosage: "625mg", category: "Antibiotic", mrp: 280, sellingPrice: 250, stock: 40, availability: true },
+      { pharmacyId: partner.id, medicineName: "Metformin 500mg", genericName: "Metformin 500mg", dosage: "500mg", category: "Antidiabetic", mrp: 28, sellingPrice: 22, stock: 200, availability: true },
+      { pharmacyId: partner.id, medicineName: "Atorvastatin 10mg", genericName: "Atorvastatin 10mg", dosage: "10mg", category: "Antilipidemic", mrp: 85, sellingPrice: 70, stock: 60, availability: true },
+      { pharmacyId: partner.id, medicineName: "Pan 40mg", genericName: "Pantoprazole 40mg", dosage: "40mg", category: "Antacid", mrp: 72, sellingPrice: 60, stock: 120, availability: true },
+      { pharmacyId: partner.id, medicineName: "Azithromycin 500mg", genericName: "Azithromycin 500mg", dosage: "500mg", category: "Antibiotic", mrp: 160, sellingPrice: 130, stock: 5, minStockAlert: 10, availability: true },
+      { pharmacyId: partner.id, medicineName: "Telma 40mg", genericName: "Telmisartan 40mg", dosage: "40mg", category: "Antihypertensive", mrp: 120, sellingPrice: 95, stock: 0, availability: false },
+    ]);
+
+    console.log("✅ Partner demo account seeded: demo@pharmacy.com / demo123");
+  } catch (e) {
+    console.error("Partner seed error:", e);
+  }
+}
 
 export async function seedDatabase() {
   try {

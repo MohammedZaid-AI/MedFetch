@@ -3,20 +3,24 @@ import { authClient, clearToken } from "../lib/auth";
 import { useState } from "react";
 import { Menu, X } from "lucide-react";
 
+const PROTECTED = ["/compare", "/upload", "/generics", "/dashboard"];
+
 const navItems = [
   { href: "/", label: "Home" },
   { href: "/compare", label: "Compare" },
   { href: "/upload", label: "Upload Rx" },
-  { href: "/pharmacies", label: "Pharmacies" },
   { href: "/generics", label: "Generics" },
+  { href: "/dashboard", label: "Dashboard" },
 ];
 
 export function PillNav() {
   const [location] = useLocation();
   const { data: session } = authClient.useSession();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   const handleSignOut = async () => {
+    setSigningOut(true);
     await authClient.signOut();
     clearToken();
     window.location.href = "/";
@@ -54,8 +58,10 @@ export function PillNav() {
           <div className="hidden md:flex" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             {navItems.map((item) => {
               const isActive = location === item.href;
+              const isProtected = PROTECTED.includes(item.href);
+              const href = (!session && isProtected) ? `/sign-in?redirect=${encodeURIComponent(item.href)}` : item.href;
               return (
-                <Link key={item.href} href={item.href}>
+                <Link key={item.href} href={href}>
                   <div style={{
                     padding: '6px 14px',
                     fontSize: 14, fontWeight: isActive ? 700 : 500,
@@ -80,13 +86,39 @@ export function PillNav() {
             {session ? (
               <>
                 <Link href="/dashboard">
-                  <div style={{
-                    padding: '6px 14px', fontSize: 13, fontWeight: 600, color: '#111',
-                    border: '2px solid #111', cursor: 'pointer',
-                    background: 'transparent',
-                  }}
-                  onMouseOver={e => (e.currentTarget as HTMLElement).style.background = '#f0f0ee'}
-                  onMouseOut={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
+                  <div
+                    style={{
+                      padding: '6px 14px', fontSize: 13, fontWeight: 700, color: '#111',
+                      border: '2.5px solid #111', cursor: 'pointer',
+                      background: 'transparent',
+                      boxShadow: '4px 4px 0 #111',
+                      userSelect: 'none',
+                      transition: 'background 0.18s ease, color 0.18s ease, box-shadow 0.15s ease, transform 0.12s ease',
+                    }}
+                    onMouseOver={e => {
+                      const el = e.currentTarget as HTMLElement;
+                      el.style.background = '#111';
+                      el.style.color = '#fff';
+                      el.style.boxShadow = '6px 6px 0 #111';
+                      el.style.transform = 'translate(-1px,-1px)';
+                    }}
+                    onMouseOut={e => {
+                      const el = e.currentTarget as HTMLElement;
+                      el.style.background = 'transparent';
+                      el.style.color = '#111';
+                      el.style.boxShadow = '4px 4px 0 #111';
+                      el.style.transform = '';
+                    }}
+                    onMouseDown={e => {
+                      const el = e.currentTarget as HTMLElement;
+                      el.style.transform = 'translate(2px,2px)';
+                      el.style.boxShadow = '2px 2px 0 #111';
+                    }}
+                    onMouseUp={e => {
+                      const el = e.currentTarget as HTMLElement;
+                      el.style.transform = 'translate(-1px,-1px)';
+                      el.style.boxShadow = '6px 6px 0 #111';
+                    }}
                   >
                     Dashboard
                   </div>
@@ -105,16 +137,56 @@ export function PillNav() {
                 </Link>
                 <button
                   onClick={handleSignOut}
+                  disabled={signingOut}
                   style={{
-                    padding: '6px 14px', fontSize: 13, fontWeight: 600, color: '#111',
-                    border: '2px solid #111', cursor: 'pointer',
-                    background: 'transparent',
+                    padding: '6px 14px', fontSize: 13, fontWeight: 700,
+                    color: signingOut ? '#fff' : '#111',
+                    background: signingOut ? '#111' : 'transparent',
+                    border: '2.5px solid #111',
+                    boxShadow: signingOut ? '2px 2px 0 #111' : '4px 4px 0 #111',
+                    cursor: signingOut ? 'not-allowed' : 'pointer',
                     fontFamily: 'inherit',
+                    display: 'flex', alignItems: 'center', gap: 6,
+                    transition: 'background 0.18s ease, color 0.18s ease, box-shadow 0.15s ease, transform 0.12s ease',
+                    userSelect: 'none',
                   }}
-                  onMouseOver={e => (e.currentTarget as HTMLElement).style.background = '#f0f0ee'}
-                  onMouseOut={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}
+                  onMouseOver={e => {
+                    if (signingOut) return;
+                    const el = e.currentTarget as HTMLElement;
+                    el.style.background = '#111';
+                    el.style.color = '#fff';
+                    el.style.boxShadow = '6px 6px 0 #111';
+                    el.style.transform = 'translate(-1px,-1px)';
+                  }}
+                  onMouseOut={e => {
+                    if (signingOut) return;
+                    const el = e.currentTarget as HTMLElement;
+                    el.style.background = 'transparent';
+                    el.style.color = '#111';
+                    el.style.boxShadow = '4px 4px 0 #111';
+                    el.style.transform = '';
+                  }}
+                  onMouseDown={e => {
+                    if (signingOut) return;
+                    const el = e.currentTarget as HTMLElement;
+                    el.style.transform = 'translate(2px,2px)';
+                    el.style.boxShadow = '2px 2px 0 #111';
+                  }}
+                  onMouseUp={e => {
+                    if (signingOut) return;
+                    const el = e.currentTarget as HTMLElement;
+                    el.style.transform = 'translate(-1px,-1px)';
+                    el.style.boxShadow = '6px 6px 0 #111';
+                  }}
                 >
-                  Sign out
+                  {signingOut ? (
+                    <>
+                      <span style={{ width: 12, height: 12, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', display: 'inline-block', animation: 'spin 0.7s linear infinite', flexShrink: 0 }} />
+                      Signing out…
+                    </>
+                  ) : (
+                    'Sign out'
+                  )}
                 </button>
               </>
             ) : (
@@ -130,7 +202,7 @@ export function PillNav() {
                     Sign in
                   </div>
                 </Link>
-                <Link href="/upload">
+                <Link href={`/sign-in?redirect=${encodeURIComponent("/upload")}`}>
                   <div style={{
                     padding: '8px 18px', fontSize: 13, fontWeight: 700, color: '#fff',
                     background: '#111', border: '2.5px solid #111',
@@ -170,18 +242,26 @@ export function PillNav() {
           background: '#F4F4F2', borderBottom: '2.5px solid #111',
         }}>
           <div style={{ display: 'flex', flexDirection: 'column', padding: '24px 32px', gap: 0 }}>
-            {navItems.map((item) => (
-              <Link key={item.href} href={item.href} onClick={() => setMobileOpen(false)}>
-                <div style={{
-                  fontSize: 22, fontWeight: 800, letterSpacing: '-0.03em', color: '#111',
-                  padding: '16px 0', borderBottom: '2px solid #111', cursor: 'pointer',
-                }}>
-                  {item.label}
-                </div>
-              </Link>
-            ))}
+            {navItems.map((item) => {
+              const isProtected = PROTECTED.includes(item.href);
+              const href = (!session && isProtected) ? `/sign-in?redirect=${encodeURIComponent(item.href)}` : item.href;
+              return (
+                <Link key={item.href} href={href} onClick={() => setMobileOpen(false)}>
+                  <div style={{
+                    fontSize: 22, fontWeight: 800, letterSpacing: '-0.03em', color: '#111',
+                    padding: '16px 0', borderBottom: '2px solid #111', cursor: 'pointer',
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                  }}>
+                    {item.label}
+                    {!session && isProtected && (
+                      <span style={{ fontSize: 11, fontWeight: 700, color: '#888', border: '1.5px solid #ccc', padding: '2px 7px', letterSpacing: '0.06em' }}>LOGIN</span>
+                    )}
+                  </div>
+                </Link>
+              );
+            })}
             <div style={{ marginTop: 28 }}>
-              <Link href="/upload" onClick={() => setMobileOpen(false)}>
+              <Link href={session ? "/upload" : `/sign-in?redirect=${encodeURIComponent("/upload")}`} onClick={() => setMobileOpen(false)}>
                 <div style={{
                   padding: '14px 24px', fontSize: 15, fontWeight: 700, color: '#fff',
                   background: '#111', border: '2.5px solid #111',
@@ -194,6 +274,7 @@ export function PillNav() {
           </div>
         </div>
       )}
+      <style>{`@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}`}</style>
     </>
   );
 }
