@@ -340,6 +340,19 @@ export default function PartnerLoginPage() {
       const data = await res.json();
       if (!res.ok) { setError(data.error ?? "Registration failed"); return; }
       savePartner(data.token, data.partner);
+      // Sync to pharmacy_owners table for admin visibility
+      try {
+        await fetch("/api/admin/owners/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ownerName: reg.ownerName,
+            email: reg.email,
+            phone: reg.phone,
+            pharmacyId: data.partner?.id ?? null,
+          }),
+        });
+      } catch {}
       navigate("/partner/dashboard");
     } catch { setError("Network error."); } finally { setLoading(false); }
   };

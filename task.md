@@ -1,27 +1,40 @@
-# Partner Portal Build Plan
+# MedFetch Admin DB System
 
-## What to build
-1. DB schema additions: `pharmacyOwner` table (userId, pharmacyId, role)
-2. API routes: `/api/partner/*` — CRUD for inventory, pharmacy settings
-3. Frontend pages (under /partner):
-   - /partner → landing (redirect to /partner/dashboard if authed as owner)
-   - /partner/login → dedicated partner login/register
-   - /partner/dashboard → overview cards
-   - /partner/inventory → medicine CRUD table
-   - /partner/settings → pharmacy address, hours, location picker
-   - /partner/analytics → search trends
-4. Partner layout component (separate from PillNav)
-5. Update app.tsx to route /partner/* without PillNav
+## PLAN
 
-## Architecture
-- No PillNav on /partner/* routes
-- Separate PartnerLayout with sidebar nav
-- Role stored in user metadata OR separate `partnerPharmacy` table
-- Simulated auth: partner login sets a flag in sessionStorage for demo
-- API: /api/partner/auth/login, /api/partner/inventory, /api/partner/pharmacy
+### 1. Schema additions
+- Add `consumers` table (separate from Better Auth `user`)
+- Add `pharmacy_owners` table (separate from `partner_pharmacies`)
+- These will mirror/sync from auth + partner auth flows
+- `partner_pharmacies` already = pharmacies table (use as-is)
+- `partner_inventory` already = inventory table (use as-is)
 
-## Style
-- Dark sidebar (#111) + white content
-- Yellow (#FACC15) accents
-- Neo-brutalist cards
-- "Swiggy Partner" vibes
+### 2. API endpoints
+- GET /api/admin/stats — live DB counts
+- GET /api/admin/consumers — paginated, searchable
+- GET /api/admin/owners — paginated, searchable  
+- GET /api/admin/pharmacies — paginated, searchable
+- GET /api/admin/inventory — paginated, searchable
+
+### 3. Auto-sync on signup
+- Consumer signup (sign-up.tsx) → inserts to consumers table
+- Partner register → already inserts to partner_pharmacies
+- Track last_login on consumer sign-in
+
+### 4. Admin pages (4 pages)
+- /admin/consumers
+- /admin/owners  
+- /admin/pharmacies
+- /admin/inventory
+- Shared DataTable component with search, pagination, sort, row count
+- Live DB Count widget on each page
+
+### 5. Routes
+- Add /admin/* routes to app.tsx (no auth guard for now — internal tool)
+
+## STATUS
+- [ ] Schema additions
+- [ ] API endpoints
+- [ ] Frontend admin pages
+- [ ] App routes
+- [ ] Consumer signup sync

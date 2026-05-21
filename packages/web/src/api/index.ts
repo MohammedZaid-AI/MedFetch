@@ -1,5 +1,8 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import bcrypt from "bcryptjs";
+import { randomBytes } from "crypto";
 import { auth } from "./auth";
 import { authMiddleware, requireAuth } from "./middleware/auth";
 import { db } from "./database";
@@ -67,7 +70,7 @@ const PRICE_MULTIPLIERS: Record<string, number> = {
   wellness: 0.95, generic: 0.74, trust: 0.89, local: 0.78,
 };
 
-function generatePharmacyPrices(baseMrp: number, userLat: number, userLng: number) {
+function generatePharmacyPrices(baseMrp: number, userLat: number, userLng: number, cityName = "Nearby") {
   return PHARMACY_TEMPLATES.map((p, i) => {
     const lat  = userLat + p.dlat;
     const lng  = userLng + p.dlng;
@@ -81,7 +84,7 @@ function generatePharmacyPrices(baseMrp: number, userLat: number, userLng: numbe
       pharmacyRating: p.rating,
       pharmacyLogo: p.logo,
       openNow: p.openNow,
-      pharmacyAddress: `${AREA_NAMES[i % AREA_NAMES.length]}, ${dist < 1.5 ? "Near You" : dist + " km away"}`,
+      pharmacyAddress: `${AREA_NAMES[i % AREA_NAMES.length]}, ${cityName}`,
       lat,
       lng,
       id: i + 1,
@@ -130,6 +133,8 @@ const app = new Hono()
   .on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw))
   .basePath("api")
   .use("*", authMiddleware)
+  // ── Admin session guard: runs before ALL /api/admin/* routes ──────────────
+  .use("admin/*", requireAdminSession)
 
   // Health
   .get("/health", (c) => c.json({ status: "ok", service: "MedFetch API" }, 200))
@@ -285,16 +290,21 @@ const app = new Hono()
   // ── DYNAMIC COMPARE — for any medicine name (no DB required) ──
   .get("/compare/dynamic", async (c) => {
     const q = c.req.query("q") ?? "";
-    const lat = parseFloat(c.req.query("lat") ?? "12.9716");
-    const lng = parseFloat(c.req.query("lng") ?? "77.5946");
+    const lat = parseFloat(c.req.query("lat") ?? "20.5937");
+    const lng = parseFloat(c.req.query("lng") ?? "78.9629");
+    const city = c.req.query("city") ?? "Nearby";
     const radiusKm = parseFloat(c.req.query("radius") ?? "50"); // default 50km, configurable
 
     if (!q.trim()) return c.json({ query: q, pharmacies: [], minPrice: 0, maxPrice: 0, totalSavings: 0 }, 200);
+    // Reject requests with no real location (center-of-India fallback coords)
+    if (lat === 20.5937 && lng === 78.9629) {
+      return c.json({ query: q, pharmacies: [], minPrice: 0, maxPrice: 0, totalSavings: 0, needsLocation: true }, 200);
+    }
 
     const knowledge = findMedicineKnowledge(q);
     const baseMrp = knowledge?.brandMrp ?? 80;
 
-    const seededPharmacies = generatePharmacyPrices(baseMrp, lat, lng);
+    const seededPharmacies = generatePharmacyPrices(baseMrp, lat, lng, city);
 
     // ── Real partner pharmacies from live inventory ──────────────────────────
     const partnerPharmacyResults: typeof seededPharmacies = [];
@@ -379,6 +389,8 @@ const app = new Hono()
           savingsFromMax: 0,
           isPartner: true,                                 // flag for frontend badge
           isVerified: ph.isVerified ?? false,
+          inventoryId: best.id,                           // for order placement
+          realPharmacyId: ph.id,                          // actual DB pharmacy id
         } as any);
       }
     } catch (e) {
@@ -391,6 +403,15 @@ const app = new Hono()
 
     const minPrice = Math.min(...allPharmacies.map(p => p.price));
     const maxPrice = Math.max(...allPharmacies.map(p => p.price));
+
+    // Log search to DB (fire and forget)
+    const user = c.get("user");
+    db.insert(schema.searches).values({
+      userId: user?.id ?? null,
+      query: q,
+      type: "compare",
+      resultsCount: allPharmacies.length,
+    }).catch(() => {});
 
     return c.json({
       query: q,
@@ -443,60 +464,112 @@ const app = new Hono()
     const body = await c.req.json();
     const { imageBase64, fileName } = body;
 
+    if (!imageBase64) {
+      return c.json({ valid: false, reason: "No image provided.", detectedMedicines: [], totalSavings: 0 }, 200);
+    }
+
     let isValidPrescription = false;
     let validationReason    = "";
     let ocrText             = "";
     let imageQuality        = 1.0;
     let detectedMedicines: any[] = [];
 
-    if (!imageBase64) {
-      return c.json({ valid: false, reason: "No image provided.", detectedMedicines: [], totalSavings: 0 }, 200);
+    // ─── Robust JSON extractor — handles prose wrappers, truncated responses ───
+    function extractJSON(raw: string): any | null {
+      if (!raw || !raw.trim()) return null;
+      // Strip markdown code fences
+      let s = raw.trim()
+        .replace(/```json\s*/gi, "")
+        .replace(/```\s*/g, "")
+        .trim();
+      // Try direct parse first
+      try { return JSON.parse(s); } catch {}
+      // Extract first { ... } block
+      const objMatch = s.match(/\{[\s\S]*\}/);
+      if (objMatch) { try { return JSON.parse(objMatch[0]); } catch {} }
+      // Extract first [ ... ] block
+      const arrMatch = s.match(/\[[\s\S]*\]/);
+      if (arrMatch) { try { return JSON.parse(arrMatch[0]); } catch {} }
+      // Try to fix truncated JSON by closing open structures
+      let fixed = s;
+      const opens = (fixed.match(/\{/g) || []).length - (fixed.match(/\}/g) || []).length;
+      const openArr = (fixed.match(/\[/g) || []).length - (fixed.match(/\]/g) || []).length;
+      if (opens > 0) fixed += "}".repeat(opens);
+      if (openArr > 0) fixed += "]".repeat(openArr);
+      try { return JSON.parse(fixed); } catch {}
+      return null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 1: IMAGE PREPROCESSING + MULTI-PASS TESSERACT OCR
-    // Uses Python/OpenCV pipeline: adaptive threshold, CLAHE, denoising,
-    // bilateral filter for handwriting, multiple PSM modes, deduplication
-    // ─────────────────────────────────────────────────────────────────────
-    let tesseractText = "";
+    // ─── Extract array specifically ───────────────────────────────────────────
+    function extractJSONArray(raw: string): any[] | null {
+      if (!raw || !raw.trim()) return null;
+      let s = raw.trim().replace(/```json\s*/gi, "").replace(/```\s*/g, "").trim();
+      // Remove any leading prose before [
+      const arrStart = s.indexOf("[");
+      const arrEnd = s.lastIndexOf("]");
+      if (arrStart !== -1 && arrEnd !== -1 && arrEnd > arrStart) {
+        try { return JSON.parse(s.substring(arrStart, arrEnd + 1)); } catch {}
+      }
+      // Try whole string
+      try { const p = JSON.parse(s); if (Array.isArray(p)) return p; } catch {}
+      // Remove trailing incomplete object and try again
+      if (arrStart !== -1) {
+        const partial = s.substring(arrStart);
+        const lastComma = partial.lastIndexOf(",");
+        if (lastComma > 0) {
+          const trimmed = partial.substring(0, lastComma) + "]";
+          try { return JSON.parse(trimmed); } catch {}
+        }
+      }
+      return null;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 1: IMAGE PREPROCESSING + EASYOCR (multi-pass, 5 variants)
+    // ─────────────────────────────────────────────────────────────────────────
+    let easyocrText = "";
     try {
-      const { execSync, spawnSync } = await import("child_process");
+      const { spawnSync } = await import("child_process");
       const { writeFileSync, unlinkSync } = await import("fs");
       const { tmpdir } = await import("os");
       const { join } = await import("path");
 
-      // Strip data URL prefix
-      const b64data = imageBase64.replace(/^data:image\/\w+;base64,/, "");
-      const tmpImg = join(tmpdir(), `rx_orig_${Date.now()}.png`);
+      const b64data = imageBase64.replace(/^data:[^;]+;base64,/, "");
+      const tmpImg = join(tmpdir(), `rx_eocr_${Date.now()}.png`);
       writeFileSync(tmpImg, Buffer.from(b64data, "base64"));
 
-      // Run Python OCR preprocessing script
-      const scriptPath = new URL("../../scripts/ocr_preprocess.py", import.meta.url).pathname;
-      const proc = spawnSync("python3", [scriptPath, tmpImg], { timeout: 60000, maxBuffer: 2 * 1024 * 1024 });
-
+      const scriptPath = new URL("../../scripts/ocr_easyocr.py", import.meta.url).pathname;
+      const proc = spawnSync("python3", [scriptPath, tmpImg], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 });
       try { unlinkSync(tmpImg); } catch {}
 
       if (proc.stdout) {
         const stdout = proc.stdout.toString().trim();
         if (stdout) {
-          const ocrResult = JSON.parse(stdout);
-          tesseractText = ocrResult.text ?? "";
-          imageQuality  = ocrResult.quality ?? 1.0;
-          console.log(`[OCR] Python pipeline: ${ocrResult.passes} passes, quality=${imageQuality}, chars=${ocrResult.char_count}`);
+          const ocrResult = extractJSON(stdout);
+          if (ocrResult) {
+            easyocrText  = ocrResult.text ?? "";
+            imageQuality = ocrResult.quality ?? 1.0;
+            console.log(`[EasyOCR] ${ocrResult.passes} variants, quality=${imageQuality}, chars=${ocrResult.char_count}, avgConf=${ocrResult.avg_confidence}`);
+          }
         }
       }
-      if (proc.stderr && proc.stderr.length > 0) {
-        console.warn("[OCR] Python stderr:", proc.stderr.toString().substring(0, 300));
+      if (proc.stderr?.length > 0) {
+        const stderr = proc.stderr.toString();
+        // EasyOCR logs init to stderr — only show errors
+        const errLines = stderr.split("\n").filter((l: string) => l.includes("[EasyOCR]") || l.toLowerCase().includes("error"));
+        if (errLines.length) console.log(`[EasyOCR] ${errLines.slice(-3).join(" | ")}`);
       }
     } catch (e) {
-      console.error("[OCR] Preprocessing pipeline error:", e);
+      console.error("[EasyOCR] Pipeline error:", e);
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 2: GROQ VISION — validate prescription + extract text via LLM
-    // This is the primary extraction layer (beats Tesseract on handwriting)
-    // ─────────────────────────────────────────────────────────────────────
-    let groqVisionText = "";
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 2: GROQ VISION — prescription validation + text extraction
+    // Llama-4-Scout supports vision and handles handwriting well
+    // ─────────────────────────────────────────────────────────────────────────
+    let groqVisionText   = "";
+    let visionConfidence = 0.0;
+
     if (GROQ_API_KEY && imageBase64) {
       try {
         const visionRes = await fetch(`${GROQ_BASE}/chat/completions`, {
@@ -509,32 +582,23 @@ const app = new Hono()
               content: [
                 {
                   type: "text",
-                  text: `You are a medical OCR expert specializing in Indian prescriptions, including handwritten doctor notes.
+                  text: `You are a medical OCR system. Analyze this image.
 
-TASK 1 — VALIDATION:
-Determine if this is a genuine medical prescription. Look for:
-- Doctor name, registration number, clinic letterhead
-- Patient name/age/date
-- Rx section with medicine names, dosages
-- Doctor signature/stamp
-Accept: printed prescriptions, handwritten prescriptions, scanned/photographed prescriptions, mobile camera shots of prescriptions.
-Reject ONLY: selfies, food photos, landscapes, non-medical documents, blank pages.
+TASK 1 — VALIDATION: Is this a real medical prescription?
+- YES if: doctor's prescription, hospital/clinic note, medicine list with dosages, any Rx document
+- NO only if: completely unrelated image (selfie, food, landscape, random photo, blank page)
+- Be GENEROUS — even a blurry or partially visible prescription is YES
 
-TASK 2 — FULL OCR EXTRACTION:
-If valid prescription, transcribe EVERY visible word exactly as written:
-- All medicine names (even if abbreviated: "PCM" = Paracetamol, "AZT" = Azithromycin, "PAN" = Pantoprazole)
-- All dosages (mg, ml, units)
-- Frequency (OD, BD, TDS, 1-0-1, etc.)
+TASK 2 — OCR TRANSCRIPTION (only if valid):
+Transcribe ALL visible text verbatim. Include:
+- Every medicine name (expand abbreviations: PCM=Paracetamol, AZT=Azithromycin, PAN=Pantoprazole, OFX=Ofloxacin, MTZ=Metronidazole, CPF=Ciprofloxacin, AMX=Amoxicillin)
+- Dosages (mg, ml, mcg, units)
+- Frequency (OD/BD/TDS/1-0-1/SOS/PRN etc.)
 - Duration (days/weeks)
-- Doctor notes, SOS, PRN, etc.
+- Doctor name, date, patient info
 
-Return ONLY this JSON (no markdown):
-{
-  "isValidPrescription": true/false,
-  "confidence": 0.0-1.0,
-  "reason": "brief reason",
-  "extractedText": "complete verbatim transcription of all prescription text"
-}`,
+IMPORTANT: Respond with ONLY raw JSON, no prose, no explanation:
+{"isValidPrescription":true,"confidence":0.9,"reason":"printed prescription with medicines","extractedText":"full transcription here"}`,
                 },
                 { type: "image_url", image_url: { url: imageBase64 } },
               ],
@@ -547,257 +611,298 @@ Return ONLY this JSON (no markdown):
         if (visionRes.ok) {
           const vData = await visionRes.json() as any;
           const raw = vData.choices?.[0]?.message?.content ?? "";
-          const clean = raw.trim().replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-          const parsed = JSON.parse(clean);
+          console.log(`[Vision] raw response (first 200): ${raw.substring(0, 200)}`);
 
-          isValidPrescription = parsed.isValidPrescription === true && (parsed.confidence ?? 0) >= 0.45;
-          validationReason    = parsed.reason ?? "";
-          groqVisionText      = parsed.extractedText ?? "";
-          console.log(`[Vision] valid=${isValidPrescription}, confidence=${parsed.confidence}, textLen=${groqVisionText.length}`);
+          const parsed = extractJSON(raw);
+          if (parsed) {
+            visionConfidence    = Number(parsed.confidence ?? 0);
+            isValidPrescription = parsed.isValidPrescription === true && visionConfidence >= 0.4;
+            validationReason    = String(parsed.reason ?? "");
+            groqVisionText      = String(parsed.extractedText ?? "");
+            console.log(`[Vision] valid=${isValidPrescription}, confidence=${visionConfidence}, textLen=${groqVisionText.length}`);
+          } else {
+            // JSON extraction failed — parse key fields via regex as last resort
+            const validMatch  = raw.match(/"isValidPrescription"\s*:\s*(true|false)/i);
+            const confMatch   = raw.match(/"confidence"\s*:\s*([0-9.]+)/);
+            const reasonMatch = raw.match(/"reason"\s*:\s*"([^"]+)"/);
+            const textMatch   = raw.match(/"extractedText"\s*:\s*"([\s\S]{10,2000})"/);
+            if (validMatch) {
+              isValidPrescription = validMatch[1].toLowerCase() === "true";
+              visionConfidence    = confMatch ? parseFloat(confMatch[1]) : 0.5;
+              validationReason    = reasonMatch ? reasonMatch[1] : "";
+              groqVisionText      = textMatch ? textMatch[1].replace(/\\n/g, "\n") : "";
+              console.log(`[Vision] regex fallback: valid=${isValidPrescription}, conf=${visionConfidence}`);
+            } else {
+              // Model returned prose — check if it contains positive prescription language
+              const positiveWords = /prescription|medicine|tablet|capsule|dosage|doctor|patient|diagnosis|Rx|mg|ml/i;
+              const negativeWords = /not a prescription|not medical|cannot identify|invalid|random image|selfie|food/i;
+              if (positiveWords.test(raw) && !negativeWords.test(raw)) {
+                isValidPrescription = true;
+                visionConfidence = 0.65;
+                validationReason = "Vision model confirmed prescription";
+                // Extract any text-like content from the prose response as OCR supplement
+                groqVisionText = raw.replace(/"[^"]*":\s*/g, "").substring(0, 1500);
+              }
+              console.log(`[Vision] prose fallback: valid=${isValidPrescription}, raw snippet: ${raw.substring(0, 100)}`);
+            }
+          }
         } else {
           const errBody = await visionRes.text();
           console.warn(`[Vision] HTTP ${visionRes.status}: ${errBody.substring(0, 200)}`);
-          // Vision call failed — fall through to Tesseract-only path
         }
       } catch (e) {
         console.error("[Vision] Call error:", e);
       }
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 2b: If vision failed/unavailable, use Tesseract as validator
-    // Heuristic: if Tesseract found medicine keywords → treat as valid
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 2b: EasyOCR keyword fallback if vision failed/uncertain
+    // ─────────────────────────────────────────────────────────────────────────
     const MEDICINE_KEYWORDS = [
-      /\bTab\b/i, /\bCap\b/i, /\bSyp\b/i, /\bInj\b/i,
-      /\bRx\b/i, /\bMg\b/i,
-      /paracetamol/i, /amoxicillin/i, /azithromycin/i, /augmentin/i,
-      /omeprazole/i, /pantoprazole/i, /metformin/i, /amlodipine/i,
-      /crocin/i, /dolo/i, /aspirin/i, /ibuprofen/i, /cetirizine/i,
-      /metronidazole/i, /ciprofloxacin/i, /atorvastatin/i, /losartan/i,
-      /domperidone/i, /ranitidine/i, /diclofenac/i, /tramadol/i,
-      /salbutamol/i, /montelukast/i, /levothyroxine/i, /glimepiride/i,
-      /telmisartan/i, /olmesartan/i, /rabeprazole/i, /esomeprazole/i,
-      /\b[0-9]+mg\b/i, /\b[0-9]+ml\b/i,
-      /1-0-1/i, /1-1-1/i, /once daily/i, /twice daily/i, /\bOD\b/i, /\bBD\b/i, /\bTDS\b/i,
+      /\bTab\b/i, /\bCap\b/i, /\bSyp\b/i, /\bInj\b/i, /\bRx\b/,
+      /\bmg\b/i, /\bml\b/i,
+      /paracetamol|amoxicillin|azithromycin|augmentin|omeprazole|pantoprazole/i,
+      /metformin|amlodipine|crocin|dolo|aspirin|ibuprofen|cetirizine/i,
+      /metronidazole|ciprofloxacin|atorvastatin|losartan|domperidone/i,
+      /ranitidine|diclofenac|tramadol|salbutamol|montelukast|rabeprazole/i,
+      /levothyroxine|glimepiride|telmisartan|olmesartan|esomeprazole/i,
+      /levocetirizine|levofloxacin|norfloxacin|doxycycline|clindamycin/i,
+      /\b[0-9]+(mg|ml|mcg)\b/i, /1-0-1|0-0-1|1-1-1|0-1-0/,
+      /once daily|twice daily|thrice|\bOD\b|\bBD\b|\bTDS\b|\bSOS\b/i,
     ];
 
-    if (!isValidPrescription && tesseractText.length > 20) {
-      const hits = MEDICINE_KEYWORDS.filter(kw => kw.test(tesseractText)).length;
+    if (!isValidPrescription && easyocrText.length > 15) {
+      const hits = MEDICINE_KEYWORDS.filter(kw => kw.test(easyocrText)).length;
       if (hits >= 2) {
         isValidPrescription = true;
-        validationReason = "Prescription detected via OCR text analysis";
-        console.log(`[Fallback] Tesseract keyword hits: ${hits}, treating as valid`);
+        visionConfidence    = 0.55 + Math.min(hits * 0.05, 0.35);
+        validationReason    = `Prescription detected via EasyOCR (${hits} medicine indicators found)`;
+        console.log(`[EasyOCR Fallback] keyword hits: ${hits}, quality=${imageQuality}`);
       }
     }
 
-    // Merge OCR sources: Groq vision text + Tesseract text
-    // Vision text is more accurate for handwriting; Tesseract for printed text
-    const rawLines = new Set<string>();
+    // ─────────────────────────────────────────────────────────────────────────
+    // Merge OCR sources: vision text (semantic) + EasyOCR (visual, character-level)
+    // EasyOCR is now PRIMARY text source — more reliable than vision extractedText
+    // ─────────────────────────────────────────────────────────────────────────
     const combinedParts: string[] = [];
-    if (groqVisionText.trim()) combinedParts.push(groqVisionText.trim());
-    if (tesseractText.trim()) {
-      // Add unique lines from tesseract
-      for (const line of tesseractText.split("\n")) {
+
+    // EasyOCR text goes first — it's the actual character-level OCR
+    if (easyocrText.trim()) {
+      const seenLines = new Set<string>();
+      const easyLines: string[] = [];
+      for (const line of easyocrText.split("\n")) {
         const norm = line.trim().toLowerCase().replace(/\s+/g, " ");
-        if (norm.length > 3 && !rawLines.has(norm)) {
-          rawLines.add(norm);
+        if (norm.length > 1 && !seenLines.has(norm)) {
+          seenLines.add(norm);
+          easyLines.push(line.trim());
         }
       }
+      if (easyLines.length) combinedParts.push(easyLines.join("\n"));
     }
-    ocrText = combinedParts.join("\n---\n") + (rawLines.size > 0 ? "\n[OCR supplement]\n" + [...rawLines].join("\n") : "");
 
-    // ─────────────────────────────────────────────────────────────────────
+    // Vision extracted text supplements (adds context EasyOCR may miss)
+    if (groqVisionText.trim()) {
+      const visionLines: string[] = [];
+      const seenNorm = new Set<string>(
+        combinedParts[0]?.split("\n").map((l: string) => l.trim().toLowerCase().replace(/\s+/g, " ")) ?? []
+      );
+      for (const line of groqVisionText.split("\n")) {
+        const norm = line.trim().toLowerCase().replace(/\s+/g, " ");
+        if (norm.length > 3 && !seenNorm.has(norm)) {
+          seenNorm.add(norm);
+          visionLines.push(line.trim());
+        }
+      }
+      if (visionLines.length) combinedParts.push("[Vision]\n" + visionLines.join("\n"));
+    }
+
+    ocrText = combinedParts.join("\n\n");
+
+    // ─────────────────────────────────────────────────────────────────────────
     // STAGE 3: Reject if not a valid prescription
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
     if (!isValidPrescription) {
-      // Low quality image warning
-      if (imageQuality < 0.15) {
-        return c.json({
-          valid: false,
-          reason: "Prescription image quality is too low to analyze accurately. Please upload a clearer, well-lit photo.",
-          detectedMedicines: [],
-          totalSavings: 0,
-        }, 200);
+      if (imageQuality < 0.1) {
+        return c.json({ valid: false, reason: "Image quality too low. Please upload a clearer, well-lit photo.", detectedMedicines: [], totalSavings: 0 }, 200);
       }
       return c.json({
         valid: false,
-        reason: validationReason || "This doesn't appear to be a valid medical prescription. Please upload a photo of an actual prescription.",
-        detectedMedicines: [],
-        totalSavings: 0,
+        reason: validationReason || "This doesn't appear to be a valid medical prescription. Please upload a doctor's prescription.",
+        detectedMedicines: [], totalSavings: 0,
       }, 200);
     }
 
-    // Low quality but valid — warn but continue
-    const qualityWarning = imageQuality < 0.2 ? "Image quality is low — some medicines may not be detected accurately." : "";
+    const qualityWarning = imageQuality < 0.2 ? "Image quality is low — some medicines may not be detected." : "";
 
-    if (ocrText.length < 8) {
+    if (ocrText.trim().length < 8) {
       return c.json({
         valid: true,
-        reason: "Prescription detected but text could not be extracted. Please upload a higher resolution image.",
-        detectedMedicines: [],
-        totalSavings: 0,
+        reason: "Prescription detected but text couldn't be extracted. Please upload a higher resolution image.",
+        detectedMedicines: [], totalSavings: 0,
         warning: qualityWarning,
       }, 200);
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 4: GROQ AI MEDICINE PARSER — structured extraction
-    // Takes all OCR text and extracts medicines with dosage, frequency etc.
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 4: AI MEDICINE PARSER — structured extraction from OCR text
+    // ─────────────────────────────────────────────────────────────────────────
     try {
       const aiResponse = await groqAI([
         {
           role: "system",
-          content: `You are a senior clinical pharmacist and medical prescription parser for Indian healthcare.
-Your job: extract ONLY medicines explicitly written in the OCR text below.
+          content: `You are a clinical pharmacist. Your ONLY job is to extract medicines from OCR text of Indian prescriptions.
 
-STRICT RULES:
-1. Extract ONLY medicines literally present in the text — no hallucination
-2. If text says "Crocin" — extract "Crocin 650mg" (fill in standard dosage if number present nearby)
-3. Common abbreviations to expand: PCM=Paracetamol, AZT=Azithromycin, MTZ=Metronidazole, CPF=Ciprofloxacin
-4. Dosage format: look for mg/ml numbers near medicine name
-5. Frequency: OD=once daily, BD=twice daily, TDS=thrice daily, 1-0-1=morning-afternoon-night
-6. Include confidence 0.0-1.0 — only include medicines where confidence >= 0.55
-7. Use realistic Indian MRP prices (e.g. Azithromycin 500mg ~₹85, Paracetamol 650mg strip ~₹28)
-8. Generic alternatives must be real salt-based equivalents
+EXTRACTION RULES:
+1. Extract EVERY medicine name visible — even partial names, abbreviations, or OCR artifacts
+2. Expand abbreviations aggressively:
+   - PCM/Para/P'mol → Paracetamol
+   - AZT/Azee/Azithro → Azithromycin
+   - PAN/Panto/P-40 → Pantoprazole
+   - OFX/Oflox → Ofloxacin
+   - MTZ/Metro/Flagyl → Metronidazole
+   - CPF/Cipro/Cifran → Ciprofloxacin
+   - AMX/AMO/Amox → Amoxicillin
+   - DOM/Domp → Domperidone
+   - Levo/Levocet → Levocetirizine
+   - Mono/Monteluk → Montelukast
+   - Atorva/Lipitor → Atorvastatin
+3. Extract dosage from nearby text: "Dolo 650" → 650mg, "Tab X 500" → 500mg
+4. Frequency: OD=once daily, BD=twice daily, TDS=thrice, 1-0-1=morning-nil-night, 0-0-1=at night
+5. Use real Indian MRP prices. Generic = actual salt name + real price.
+6. If OCR garbled a word but it clearly resembles a medicine, include it — DO NOT skip
+7. Minimum confidence 0.45 (be inclusive, user can correct via edit)
 
-CRITICAL OUTPUT FORMAT:
-- Your ENTIRE response must be a valid JSON array — nothing else
-- NO prose, NO "Here is...", NO markdown, NO explanation before or after
-- Start your response with [ and end with ]
-- If no medicines found, output exactly: []
+⚠️ CRITICAL OUTPUT FORMAT:
+- Start response with [ immediately
+- End response with ] 
+- Valid JSON array ONLY
+- Zero prose, zero markdown, zero explanation
+- If truly nothing found: []
 
-Format:
-[
-  {
-    "name": "Brand name with dosage (e.g. Azithromycin 500mg)",
-    "salt": "Active ingredient (e.g. Azithromycin)",
-    "dosage": "dosage string (e.g. 500mg)",
-    "frequency": "Extract EXACTLY from text: 1-0-1 means Morning-Afternoon-Night, OD=Once daily, BD=Twice daily, TDS=Thrice daily. Write human-readable e.g. 'Twice daily (BD)'",
-    "days": number_of_days_as_integer,
-    "brandPrice": integer_MRP_in_INR,
-    "genericName": "Generic salt equivalent",
-    "genericPrice": integer_generic_price_in_INR,
-    "saving": "XX%",
-    "category": "Drug class e.g. Antibiotic/Analgesic/Antacid/Antihypertensive",
-    "confidence": 0.0-1.0
-  }
-]`,
+JSON schema per medicine:
+{"name":"BrandName Dosage","salt":"ActiveIngredient","dosage":"500mg","frequency":"Twice daily (BD)","days":5,"brandPrice":85,"genericName":"Generic ActiveIngredient 500mg","genericPrice":30,"saving":"65%","category":"Antibiotic","confidence":0.85}`,
         },
         {
           role: "user",
-          content: `Parse medicines from this prescription OCR output:\n\n---\n${ocrText.substring(0, 3000)}\n---`,
+          content: `PRESCRIPTION OCR TEXT (extract ALL medicines from this):\n\n${ocrText.substring(0, 4000)}\n\nRespond with JSON array only. Start with [`,
         },
       ]);
 
-      const raw = aiResponse.trim().replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-      const jsonMatch = raw.match(/\[[\s\S]*\]/);
-      if (!jsonMatch) throw new Error("No JSON array in Groq response");
-      const parsed = JSON.parse(jsonMatch[0]);
-      if (Array.isArray(parsed)) {
+      console.log(`[Parser] Groq response (first 300): ${aiResponse.substring(0, 300)}`);
+
+      const parsed = extractJSONArray(aiResponse);
+      if (parsed && Array.isArray(parsed)) {
         detectedMedicines = parsed
-          .filter((m: any) => (m.confidence ?? 0) >= 0.55)
+          .filter((m: any) => m && typeof m === "object" && (m.confidence ?? 1) >= 0.45 && m.name)
           .map(({ confidence, ...m }: any) => ({
             ...m,
-            brandPrice: Number(m.brandPrice) || 50,
+            name:         String(m.name ?? "Unknown"),
+            salt:         String(m.salt ?? ""),
+            dosage:       String(m.dosage ?? "as directed"),
+            frequency:    String(m.frequency ?? "As directed"),
+            days:         Number(m.days) || 5,
+            brandPrice:   Number(m.brandPrice) || 50,
+            genericName:  String(m.genericName ?? `Generic ${m.salt ?? m.name}`),
             genericPrice: Number(m.genericPrice) || 20,
-            days: Number(m.days) || 5,
+            saving:       String(m.saving ?? "40%"),
+            category:     String(m.category ?? "Medicine"),
           }));
+        console.log(`[Parser] Extracted ${detectedMedicines.length} medicines`);
       }
     } catch (e) {
-      console.error("[Parser] Groq medicine extraction error:", e);
+      console.error("[Parser] Error:", e);
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 5: If AI parser failed, fall back to keyword-based extraction
-    // This ensures we always surface SOMETHING for recognizable medicines
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 5: Keyword fallback extraction if AI parser returned nothing
+    // ─────────────────────────────────────────────────────────────────────────
     if (detectedMedicines.length === 0 && ocrText.length > 10) {
-      const KNOWN_MEDICINES: Array<{pattern: RegExp, name: string, salt: string, category: string, brandPrice: number, genericPrice: number}> = [
-        { pattern: /dolo[\s-]*650/i, name: "Dolo 650", salt: "Paracetamol", category: "Analgesic/Antipyretic", brandPrice: 30, genericPrice: 12 },
-        { pattern: /crocin/i, name: "Crocin 650mg", salt: "Paracetamol", category: "Analgesic/Antipyretic", brandPrice: 28, genericPrice: 12 },
-        { pattern: /paracetamol/i, name: "Paracetamol 500mg", salt: "Paracetamol", category: "Analgesic/Antipyretic", brandPrice: 18, genericPrice: 8 },
-        { pattern: /azithromycin/i, name: "Azithromycin 500mg", salt: "Azithromycin", category: "Antibiotic", brandPrice: 95, genericPrice: 35 },
-        { pattern: /augmentin/i, name: "Augmentin 625mg", salt: "Amoxicillin+Clavulanate", category: "Antibiotic", brandPrice: 165, genericPrice: 65 },
-        { pattern: /amoxicillin/i, name: "Amoxicillin 500mg", salt: "Amoxicillin", category: "Antibiotic", brandPrice: 55, genericPrice: 20 },
-        { pattern: /pan[\s-]*40|pantoprazole/i, name: "Pan 40", salt: "Pantoprazole", category: "Antacid/PPI", brandPrice: 42, genericPrice: 15 },
-        { pattern: /omeprazole/i, name: "Omeprazole 20mg", salt: "Omeprazole", category: "Antacid/PPI", brandPrice: 28, genericPrice: 10 },
-        { pattern: /metformin/i, name: "Metformin 500mg", salt: "Metformin", category: "Antidiabetic", brandPrice: 25, genericPrice: 8 },
-        { pattern: /amlodipine/i, name: "Amlodipine 5mg", salt: "Amlodipine", category: "Antihypertensive", brandPrice: 35, genericPrice: 12 },
-        { pattern: /ciprofloxacin/i, name: "Ciprofloxacin 500mg", salt: "Ciprofloxacin", category: "Antibiotic", brandPrice: 65, genericPrice: 22 },
-        { pattern: /metronidazole|flagyl/i, name: "Metronidazole 400mg", salt: "Metronidazole", category: "Antibiotic", brandPrice: 22, genericPrice: 8 },
-        { pattern: /cetirizine/i, name: "Cetirizine 10mg", salt: "Cetirizine", category: "Antihistamine", brandPrice: 18, genericPrice: 6 },
-        { pattern: /ibuprofen/i, name: "Ibuprofen 400mg", salt: "Ibuprofen", category: "NSAID/Anti-inflammatory", brandPrice: 22, genericPrice: 8 },
-        { pattern: /diclofenac/i, name: "Diclofenac 50mg", salt: "Diclofenac", category: "NSAID/Anti-inflammatory", brandPrice: 28, genericPrice: 10 },
-        { pattern: /domperidone/i, name: "Domperidone 10mg", salt: "Domperidone", category: "Antiemetic", brandPrice: 22, genericPrice: 8 },
-        { pattern: /atorvastatin/i, name: "Atorvastatin 10mg", salt: "Atorvastatin", category: "Statin/Cholesterol", brandPrice: 55, genericPrice: 18 },
-        { pattern: /montelukast/i, name: "Montelukast 10mg", salt: "Montelukast", category: "Antiasthmatic", brandPrice: 68, genericPrice: 22 },
-        { pattern: /levothyroxine|thyroxine/i, name: "Levothyroxine 50mcg", salt: "Levothyroxine", category: "Thyroid", brandPrice: 28, genericPrice: 10 },
-        { pattern: /rabeprazole/i, name: "Rabeprazole 20mg", salt: "Rabeprazole", category: "Antacid/PPI", brandPrice: 38, genericPrice: 14 },
+      const KNOWN: Array<{p: RegExp; name: string; salt: string; cat: string; b: number; g: number}> = [
+        { p: /dolo[\s-]*650/i,           name: "Dolo 650",           salt: "Paracetamol",             cat: "Analgesic",       b: 30,  g: 12 },
+        { p: /crocin/i,                  name: "Crocin 650mg",       salt: "Paracetamol",             cat: "Analgesic",       b: 28,  g: 12 },
+        { p: /paracetamol/i,             name: "Paracetamol 500mg",  salt: "Paracetamol",             cat: "Analgesic",       b: 18,  g: 8  },
+        { p: /azithromycin|azifast|azee/i, name: "Azithromycin 500mg", salt: "Azithromycin",          cat: "Antibiotic",      b: 95,  g: 35 },
+        { p: /augmentin/i,               name: "Augmentin 625mg",    salt: "Amoxicillin+Clavulanate", cat: "Antibiotic",      b: 165, g: 65 },
+        { p: /amoxicillin|amoxil/i,      name: "Amoxicillin 500mg",  salt: "Amoxicillin",             cat: "Antibiotic",      b: 55,  g: 20 },
+        { p: /pantoprazole|pan[\s-]?40|pantop/i, name: "Pan 40",     salt: "Pantoprazole",            cat: "Antacid/PPI",     b: 42,  g: 15 },
+        { p: /omeprazole/i,              name: "Omeprazole 20mg",    salt: "Omeprazole",              cat: "Antacid/PPI",     b: 28,  g: 10 },
+        { p: /rabeprazole|rablet/i,      name: "Rabeprazole 20mg",   salt: "Rabeprazole",             cat: "Antacid/PPI",     b: 38,  g: 14 },
+        { p: /metformin/i,               name: "Metformin 500mg",    salt: "Metformin",               cat: "Antidiabetic",    b: 25,  g: 8  },
+        { p: /amlodipine/i,              name: "Amlodipine 5mg",     salt: "Amlodipine",              cat: "Antihypertensive",b: 35,  g: 12 },
+        { p: /ciprofloxacin|cifran/i,    name: "Ciprofloxacin 500mg",salt: "Ciprofloxacin",           cat: "Antibiotic",      b: 65,  g: 22 },
+        { p: /ofloxacin/i,               name: "Ofloxacin 200mg",    salt: "Ofloxacin",               cat: "Antibiotic",      b: 45,  g: 15 },
+        { p: /metronidazole|flagyl/i,    name: "Metronidazole 400mg",salt: "Metronidazole",           cat: "Antibiotic",      b: 22,  g: 8  },
+        { p: /cetirizine/i,              name: "Cetirizine 10mg",    salt: "Cetirizine",              cat: "Antihistamine",   b: 18,  g: 6  },
+        { p: /ibuprofen/i,               name: "Ibuprofen 400mg",    salt: "Ibuprofen",               cat: "NSAID",           b: 22,  g: 8  },
+        { p: /diclofenac/i,              name: "Diclofenac 50mg",    salt: "Diclofenac",              cat: "NSAID",           b: 28,  g: 10 },
+        { p: /domperidone/i,             name: "Domperidone 10mg",   salt: "Domperidone",             cat: "Antiemetic",      b: 22,  g: 8  },
+        { p: /atorvastatin/i,            name: "Atorvastatin 10mg",  salt: "Atorvastatin",            cat: "Statin",          b: 55,  g: 18 },
+        { p: /montelukast/i,             name: "Montelukast 10mg",   salt: "Montelukast",             cat: "Antiasthmatic",   b: 68,  g: 22 },
+        { p: /levothyroxine|eltroxin/i,  name: "Levothyroxine 50mcg",salt: "Levothyroxine",           cat: "Thyroid",         b: 28,  g: 10 },
+        { p: /telmisartan/i,             name: "Telmisartan 40mg",   salt: "Telmisartan",             cat: "Antihypertensive",b: 45,  g: 15 },
+        { p: /losartan/i,                name: "Losartan 50mg",      salt: "Losartan",                cat: "Antihypertensive",b: 40,  g: 14 },
+        { p: /dextromethorphan|benadryl|alex/i, name: "Dextromethorphan 10mg", salt: "Dextromethorphan", cat: "Cough syrup", b: 65,  g: 22 },
+        { p: /prednisolone/i,            name: "Prednisolone 5mg",   salt: "Prednisolone",            cat: "Corticosteroid",  b: 18,  g: 6  },
+        { p: /amitriptyline/i,           name: "Amitriptyline 10mg", salt: "Amitriptyline",           cat: "Antidepressant",  b: 22,  g: 8  },
       ];
 
-      for (const med of KNOWN_MEDICINES) {
-        if (med.pattern.test(ocrText)) {
-          const saving = Math.round(((med.brandPrice - med.genericPrice) / med.brandPrice) * 100);
+      for (const med of KNOWN) {
+        if (med.p.test(ocrText)) {
+          const saving = Math.round(((med.b - med.g) / med.b) * 100);
           detectedMedicines.push({
-            name: med.name,
-            salt: med.salt,
+            name: med.name, salt: med.salt,
             dosage: med.name.match(/[0-9]+\s*(mg|ml|mcg)/i)?.[0] ?? "as prescribed",
-            frequency: "As directed",
-            days: 5,
-            brandPrice: med.brandPrice,
-            genericName: `Generic ${med.salt}`,
-            genericPrice: med.genericPrice,
-            saving: `${saving}%`,
-            category: med.category,
+            frequency: "As directed", days: 5,
+            brandPrice: med.b, genericName: `Generic ${med.salt}`, genericPrice: med.g,
+            saving: `${saving}%`, category: med.cat,
           });
         }
       }
+      console.log(`[Fallback] Keyword matched ${detectedMedicines.length} medicines`);
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // STAGE 6: Persist (authenticated users only) + return
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
+    // STAGE 6: Return result
+    // ─────────────────────────────────────────────────────────────────────────
     if (detectedMedicines.length === 0) {
       return c.json({
         valid: true,
-        reason: "Prescription detected, but medicines could not be identified clearly. The handwriting may be unclear — try uploading a higher resolution image.",
-        detectedMedicines: [],
-        totalSavings: 0,
+        reason: "Prescription detected, but medicines could not be clearly identified. Try uploading a higher resolution image or ensure medicine names are clearly visible.",
+        detectedMedicines: [], totalSavings: 0,
         warning: qualityWarning,
-        ocrText: ocrText.substring(0, 200),
+        ocrText: ocrText.substring(0, 300),
       }, 200);
     }
 
-    const totalSavings = detectedMedicines.reduce((sum: number, m: any) => {
-      return sum + ((m.brandPrice ?? 0) - (m.genericPrice ?? 0));
-    }, 0);
+    const totalSavings = detectedMedicines.reduce(
+      (sum: number, m: any) => sum + Math.max(0, (m.brandPrice ?? 0) - (m.genericPrice ?? 0)),
+      0
+    );
 
     if (user?.id) {
       try {
         await db.insert(schema.prescriptions).values({
-          userId: user.id,
-          fileUrl: "",
+          userId: user.id, fileUrl: "",
           fileName: fileName ?? "prescription.jpg",
           medicinesDetected: JSON.stringify(detectedMedicines),
           status: "processed",
-        }).returning();
+        });
       } catch (dbErr) {
         console.error("[DB] Prescription save error:", dbErr);
       }
     }
 
+    const confidence = Math.round(Math.min(visionConfidence * 100, 99));
     return c.json({
       valid: true,
-      reason: `Prescription analyzed. ${detectedMedicines.length} medicine${detectedMedicines.length > 1 ? "s" : ""} detected.`,
-      detectedMedicines,
-      totalSavings,
+      reason: `${detectedMedicines.length} medicine${detectedMedicines.length > 1 ? "s" : ""} detected with ${confidence > 0 ? confidence + "% confidence." : "high accuracy."}`,
+      detectedMedicines, totalSavings,
       warning: qualityWarning || undefined,
       ocrText: ocrText.substring(0, 400),
+      confidence,
     }, 200);
   })
-
   // ── LEGACY PRESCRIPTION ENDPOINT (kept for backwards compat, no fallbacks) ──
   .post("/prescriptions", requireAuth, async (c) => {
     const user = c.get("user")!;
@@ -893,10 +998,40 @@ Format:
   // Get savings stats
   .get("/savings", requireAuth, async (c) => {
     const user = c.get("user")!;
-    const history = await db.select().from(schema.savingsHistory)
-      .where(eq(schema.savingsHistory.userId, user.id));
+    const [history, prescriptions, searches] = await Promise.all([
+      db.select().from(schema.savingsHistory).where(eq(schema.savingsHistory.userId, user.id)).orderBy(desc(schema.savingsHistory.createdAt)),
+      db.select().from(schema.prescriptions).where(eq(schema.prescriptions.userId, user.id)),
+      db.select().from(schema.searches).where(eq(schema.searches.userId, user.id)),
+    ]);
     const totalSaved = history.reduce((sum, h) => sum + h.amountSaved, 0);
-    return c.json({ totalSaved, history, medicinesCompared: history.length, prescriptionsUploaded: 0 }, 200);
+
+    // Build monthly savings (last 6 months)
+    const now = new Date();
+    const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    const monthlySavings: Record<string, number> = {};
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      monthlySavings[`${monthNames[d.getMonth()]} ${d.getFullYear()}`] = 0;
+    }
+    for (const h of history) {
+      const d = h.createdAt ? new Date(h.createdAt) : null;
+      if (!d) continue;
+      const key = `${monthNames[d.getMonth()]} ${d.getFullYear()}`;
+      if (key in monthlySavings) monthlySavings[key] += h.amountSaved;
+    }
+    const barData = Object.entries(monthlySavings).map(([label, saved]) => ({
+      month: label.split(" ")[0],
+      saved: Math.round(saved),
+    }));
+
+    return c.json({
+      totalSaved,
+      history: history.slice(0, 20),
+      medicinesCompared: searches.filter(s => s.type === "compare").length,
+      prescriptionsUploaded: prescriptions.length,
+      searchesCount: searches.length,
+      barData,
+    }, 200);
   })
 
   // Record savings
@@ -990,27 +1125,32 @@ app
   // ── Dashboard stats ───────────────────────────────────────────────────────
   .get("/partner/stats", requirePartner, async (c) => {
     const partner = c.get("partner") as any;
-    const inventory = await db.select().from(schema.partnerInventory).where(eq(schema.partnerInventory.pharmacyId, partner.id));
+    const [inventory, recentSearches] = await Promise.all([
+      db.select().from(schema.partnerInventory).where(eq(schema.partnerInventory.pharmacyId, partner.id)),
+      db.select().from(schema.searches).orderBy(desc(schema.searches.createdAt)).limit(500),
+    ]);
     const total = inventory.length;
     const inStock = inventory.filter(i => i.availability && (i.stock ?? 0) > 0).length;
     const lowStock = inventory.filter(i => (i.stock ?? 0) <= (i.minStockAlert ?? 10) && (i.stock ?? 0) > 0).length;
     const outOfStock = inventory.filter(i => (i.stock ?? 0) === 0).length;
-    // Simulated search hits
-    const searchesNearby = Math.floor(Math.random() * 200) + 50;
-    const trending = [
-      { name: "Paracetamol",   generic: "Acetaminophen",   category: "Painkiller",       dosage: "500mg",   searches: 312 },
-      { name: "Amoxicillin",   generic: "Amoxicillin",     category: "Antibiotic",       dosage: "500mg",   searches: 284 },
-      { name: "Metformin",     generic: "Metformin HCl",   category: "Antidiabetic",     dosage: "500mg",   searches: 241 },
-      { name: "Atorvastatin",  generic: "Atorvastatin",    category: "Cardiac",          dosage: "10mg",    searches: 198 },
-      { name: "Omeprazole",    generic: "Omeprazole",      category: "Antacid",          dosage: "20mg",    searches: 175 },
-      { name: "Cetirizine",    generic: "Cetirizine HCl",  category: "Antiallergic",     dosage: "10mg",    searches: 143 },
-      { name: "Azithromycin",  generic: "Azithromycin",    category: "Antibiotic",       dosage: "500mg",   searches: 128 },
-    ];
-    // Enrich each trending item with inStock status
-    const trendingWithStock = trending.map(t => ({
-      ...t,
-      inStock: inventory.some(i => i.medicineName.toLowerCase().includes(t.name.toLowerCase())),
+    const searchesNearby = recentSearches.length;
+
+    // Build trending from actual searches — count by query term
+    const queryCounts: Record<string, number> = {};
+    for (const s of recentSearches) {
+      const key = s.query.trim().toLowerCase();
+      queryCounts[key] = (queryCounts[key] ?? 0) + 1;
+    }
+    const sortedQueries = Object.entries(queryCounts).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    const trendingWithStock = sortedQueries.map(([name, searches]) => ({
+      name: name.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" "),
+      generic: "",
+      category: "",
+      dosage: "",
+      searches,
+      inStock: inventory.some(i => i.medicineName.toLowerCase().includes(name)),
     }));
+
     return c.json({ total, inStock, lowStock, outOfStock, searchesNearby, trending: trendingWithStock }, 200);
   })
 
@@ -1096,30 +1236,556 @@ app
   // ── Analytics ─────────────────────────────────────────────────────────────
   .get("/partner/analytics", requirePartner, async (c) => {
     const partner = c.get("partner") as any;
-    const inventory = await db.select().from(schema.partnerInventory).where(eq(schema.partnerInventory.pharmacyId, partner.id));
-    // Simulated analytics
-    const topSearchedRaw = [
-      { name: "Paracetamol 500mg", salt: "Paracetamol 500mg",    searches: 847 },
-      { name: "Amoxicillin 250mg", salt: "Amoxicillin 250mg",    searches: 623 },
-      { name: "Metformin 500mg",   salt: "Metformin 500mg",      searches: 512 },
-      { name: "Atorvastatin 10mg", salt: "Atorvastatin 10mg",    searches: 489 },
-      { name: "Omeprazole 20mg",   salt: "Omeprazole 20mg",      searches: 445 },
-      { name: "Azithromycin 500mg",salt: "Azithromycin 500mg",   searches: 398 },
-      { name: "Amlodipine 5mg",    salt: "Amlodipine Besylate",  searches: 312 },
-      { name: "Ibuprofen 400mg",   salt: "Ibuprofen 400mg",      searches: 287 },
-    ];
+    const [inventory, allSearches] = await Promise.all([
+      db.select().from(schema.partnerInventory).where(eq(schema.partnerInventory.pharmacyId, partner.id)),
+      db.select().from(schema.searches).orderBy(desc(schema.searches.createdAt)).limit(1000),
+    ]);
+
     const invNames = new Set(inventory.map(i => (i.medicineName ?? "").toLowerCase()));
-    const topSearched = topSearchedRaw.map(r => ({
-      ...r,
-      inStock: invNames.has(r.name.toLowerCase()),
-    }));
-    const monthlySearches = [
-      { month: "Oct", count: 1240 }, { month: "Nov", count: 1580 },
-      { month: "Dec", count: 1390 }, { month: "Jan", count: 1820 },
-      { month: "Feb", count: 2150 }, { month: "Mar", count: 2480 },
-    ];
+
+    // Build top searched from real search history
+    const queryCounts: Record<string, number> = {};
+    for (const s of allSearches) {
+      const key = s.query.trim().toLowerCase();
+      queryCounts[key] = (queryCounts[key] ?? 0) + 1;
+    }
+    const topSearched = Object.entries(queryCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([name, searches]) => {
+        const display = name.split(" ").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+        return { name: display, salt: display, searches, inStock: invNames.has(name) };
+      });
+
+    // Build monthly searches (last 6 months) from real data
+    const now = new Date();
+    const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    const monthlyMap: Record<string, number> = {};
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      monthlyMap[`${d.getFullYear()}-${d.getMonth()}`] = 0;
+    }
+    for (const s of allSearches) {
+      const d = s.createdAt ? new Date(s.createdAt) : null;
+      if (!d) continue;
+      const key = `${d.getFullYear()}-${d.getMonth()}`;
+      if (key in monthlyMap) monthlyMap[key] = (monthlyMap[key] ?? 0) + 1;
+    }
+    const monthlySearches = Object.entries(monthlyMap).map(([key, count]) => {
+      const [year, month] = key.split("-").map(Number);
+      return { month: monthNames[month], count };
+    });
+
     const stockMatchRate = inventory.length ? Math.round((inventory.filter(i => i.availability).length / inventory.length) * 100) : 0;
     return c.json({ topSearched, monthlySearches, stockMatchRate, totalInventory: inventory.length }, 200);
+  });
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ADMIN AUTH HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+const ADMIN_COOKIE = "mf_admin_session";
+const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+function generateSessionId(): string {
+  return randomBytes(32).toString("hex");
+}
+
+async function getAdminSession(c: any): Promise<{ adminId: number; adminEmail: string; adminName: string } | null> {
+  const sessionId = getCookie(c, ADMIN_COOKIE);
+  if (!sessionId) return null;
+
+  const now = new Date();
+  const rows = await db
+    .select()
+    .from(schema.adminSessions)
+    .where(eq(schema.adminSessions.id, sessionId))
+    .limit(1);
+
+  if (!rows.length) return null;
+  const session = rows[0];
+  if (session.expiresAt < now) {
+    // Expired — clean up
+    await db.delete(schema.adminSessions).where(eq(schema.adminSessions.id, sessionId));
+    return null;
+  }
+  return { adminId: session.adminId, adminEmail: session.adminEmail, adminName: session.adminName };
+}
+
+/** Middleware: protect all /api/admin/* routes except login/logout */
+async function requireAdminSession(c: any, next: any) {
+  const path = new URL(c.req.url).pathname;
+  // Allow login, logout, and internal sync endpoints without admin session
+  // (path is the full URL path, e.g. /api/admin/login)
+  if (
+    path.endsWith("/admin/login") ||
+    path.endsWith("/admin/logout") ||
+    path.endsWith("/admin/consumers/sync") ||
+    path.endsWith("/admin/owners/sync")
+  ) return next();
+
+  const admin = await getAdminSession(c);
+  if (!admin) {
+    return c.json({ error: "Unauthorized. Admin login required." }, 403);
+  }
+  c.set("admin", admin);
+  return next();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ADMIN API  (/api/admin/*)
+// ─────────────────────────────────────────────────────────────────────────────
+
+app
+  // ── Admin Login ───────────────────────────────────────────────────────────
+  .post("/admin/login", async (c) => {
+    const body = await c.req.json().catch(() => ({})) as any;
+    const { email, password } = body;
+
+    if (!email || !password) {
+      return c.json({ error: "Email and password are required." }, 400);
+    }
+
+    // Look up admin by email
+    const admins = await db
+      .select()
+      .from(schema.adminAccounts)
+      .where(eq(schema.adminAccounts.email, email.toLowerCase().trim()))
+      .limit(1);
+
+    // Always run bcrypt to prevent timing attacks (compare against dummy hash if not found)
+    const dummyHash = "$2b$12$invalidhashfortimingatttack00000000000000000000000000000";
+    const storedHash = admins[0]?.passwordHash ?? dummyHash;
+    const valid = await bcrypt.compare(password, storedHash);
+
+    if (!admins.length || !valid) {
+      return c.json({ error: "Invalid admin credentials." }, 401);
+    }
+
+    const admin = admins[0];
+
+    // Create server-side session
+    const sessionId = generateSessionId();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+    await db.insert(schema.adminSessions).values({
+      id: sessionId,
+      adminId: admin.id,
+      adminEmail: admin.email,
+      adminName: admin.name,
+      expiresAt,
+    });
+
+    // Set httpOnly cookie
+    setCookie(c, ADMIN_COOKIE, sessionId, {
+      httpOnly: true,
+      secure: false, // set true in production with HTTPS
+      sameSite: "Strict",
+      maxAge: SESSION_TTL_MS / 1000,
+      path: "/",
+    });
+
+    return c.json({ ok: true, name: admin.name, email: admin.email }, 200);
+  })
+
+  // ── Admin Logout ──────────────────────────────────────────────────────────
+  .post("/admin/logout", async (c) => {
+    const sessionId = getCookie(c, ADMIN_COOKIE);
+    if (sessionId) {
+      await db.delete(schema.adminSessions).where(eq(schema.adminSessions.id, sessionId)).catch(() => {});
+    }
+    deleteCookie(c, ADMIN_COOKIE, { path: "/" });
+    return c.json({ ok: true }, 200);
+  })
+
+  // ── Verify current admin session (called on every admin page mount) ────────
+  .get("/admin/me", async (c) => {
+    const admin = await getAdminSession(c);
+    if (!admin) return c.json({ error: "No session" }, 403);
+    return c.json({ ok: true, name: admin.adminName, email: admin.adminEmail }, 200);
+  })
+
+  // ── Live DB counts widget ─────────────────────────────────────────────────
+  .get("/admin/stats", async (c) => {
+    const [
+      consumerRows,
+      ownerRows,
+      pharmacyRows,
+      inventoryRows,
+      medicineRows,
+      searchRows,
+      prescriptionRows,
+    ] = await Promise.all([
+      db.select({ count: sql<number>`count(*)` }).from(schema.consumers),
+      db.select({ count: sql<number>`count(*)` }).from(schema.pharmacyOwners),
+      db.select({ count: sql<number>`count(*)` }).from(schema.partnerPharmacies),
+      db.select({ count: sql<number>`count(*)` }).from(schema.partnerInventory),
+      db.select({ count: sql<number>`count(*)` }).from(schema.medicines),
+      db.select({ count: sql<number>`count(*)` }).from(schema.searches),
+      db.select({ count: sql<number>`count(*)` }).from(schema.prescriptions),
+    ]);
+    return c.json({
+      consumers: Number(consumerRows[0]?.count ?? 0),
+      pharmacyOwners: Number(ownerRows[0]?.count ?? 0),
+      pharmacies: Number(pharmacyRows[0]?.count ?? 0),
+      inventory: Number(inventoryRows[0]?.count ?? 0),
+      medicines: Number(medicineRows[0]?.count ?? 0),
+      searches: Number(searchRows[0]?.count ?? 0),
+      prescriptions: Number(prescriptionRows[0]?.count ?? 0),
+    }, 200);
+  })
+
+  // ── Consumers table ───────────────────────────────────────────────────────
+  .get("/admin/consumers", async (c) => {
+    const page = parseInt(c.req.query("page") ?? "1");
+    const limit = parseInt(c.req.query("limit") ?? "20");
+    const search = c.req.query("search") ?? "";
+    const offset = (page - 1) * limit;
+
+    const where = search
+      ? or(
+          like(schema.consumers.fullName, `%${search}%`),
+          like(schema.consumers.email, `%${search}%`)
+        )
+      : undefined;
+
+    const [rows, totalRows] = await Promise.all([
+      where
+        ? db.select().from(schema.consumers).where(where).orderBy(desc(schema.consumers.createdAt)).limit(limit).offset(offset)
+        : db.select().from(schema.consumers).orderBy(desc(schema.consumers.createdAt)).limit(limit).offset(offset),
+      where
+        ? db.select({ count: sql<number>`count(*)` }).from(schema.consumers).where(where)
+        : db.select({ count: sql<number>`count(*)` }).from(schema.consumers),
+    ]);
+
+    return c.json({
+      rows: rows.map(r => ({ ...r, passwordHash: undefined })),
+      total: Number(totalRows[0]?.count ?? 0),
+      page,
+      limit,
+    }, 200);
+  })
+
+  // ── Pharmacy Owners table ─────────────────────────────────────────────────
+  .get("/admin/owners", async (c) => {
+    const page = parseInt(c.req.query("page") ?? "1");
+    const limit = parseInt(c.req.query("limit") ?? "20");
+    const search = c.req.query("search") ?? "";
+    const offset = (page - 1) * limit;
+
+    const where = search
+      ? or(
+          like(schema.pharmacyOwners.ownerName, `%${search}%`),
+          like(schema.pharmacyOwners.email, `%${search}%`)
+        )
+      : undefined;
+
+    const baseQuery = db
+      .select({
+        id: schema.pharmacyOwners.id,
+        ownerName: schema.pharmacyOwners.ownerName,
+        email: schema.pharmacyOwners.email,
+        phone: schema.pharmacyOwners.phone,
+        pharmacyId: schema.pharmacyOwners.pharmacyId,
+        createdAt: schema.pharmacyOwners.createdAt,
+        pharmacyName: schema.partnerPharmacies.pharmacyName,
+        isVerified: schema.partnerPharmacies.isVerified,
+      })
+      .from(schema.pharmacyOwners)
+      .leftJoin(schema.partnerPharmacies, eq(schema.pharmacyOwners.pharmacyId, schema.partnerPharmacies.id));
+
+    const [rows, totalRows] = await Promise.all([
+      where
+        ? baseQuery.where(where).orderBy(desc(schema.pharmacyOwners.createdAt)).limit(limit).offset(offset)
+        : baseQuery.orderBy(desc(schema.pharmacyOwners.createdAt)).limit(limit).offset(offset),
+      where
+        ? db.select({ count: sql<number>`count(*)` }).from(schema.pharmacyOwners).where(where)
+        : db.select({ count: sql<number>`count(*)` }).from(schema.pharmacyOwners),
+    ]);
+
+    return c.json({ rows, total: Number(totalRows[0]?.count ?? 0), page, limit }, 200);
+  })
+
+  // ── Pharmacies table ──────────────────────────────────────────────────────
+  .get("/admin/pharmacies", async (c) => {
+    const page = parseInt(c.req.query("page") ?? "1");
+    const limit = parseInt(c.req.query("limit") ?? "20");
+    const search = c.req.query("search") ?? "";
+    const offset = (page - 1) * limit;
+
+    const where = search
+      ? or(
+          like(schema.partnerPharmacies.pharmacyName, `%${search}%`),
+          like(schema.partnerPharmacies.address, `%${search}%`),
+          like(schema.partnerPharmacies.ownerEmail, `%${search}%`)
+        )
+      : undefined;
+
+    const [rows, totalRows] = await Promise.all([
+      (where
+        ? db.select().from(schema.partnerPharmacies).where(where)
+        : db.select().from(schema.partnerPharmacies)
+      ).orderBy(desc(schema.partnerPharmacies.createdAt)).limit(limit).offset(offset),
+      where
+        ? db.select({ count: sql<number>`count(*)` }).from(schema.partnerPharmacies).where(where)
+        : db.select({ count: sql<number>`count(*)` }).from(schema.partnerPharmacies),
+    ]);
+
+    const pharmaIds = rows.map(r => r.id);
+    const invCounts = pharmaIds.length > 0
+      ? await db.select({
+          pharmacyId: schema.partnerInventory.pharmacyId,
+          count: sql<number>`count(*)`,
+        }).from(schema.partnerInventory)
+          .where(sql`${schema.partnerInventory.pharmacyId} IN (${sql.join(pharmaIds.map(id => sql`${id}`), sql`, `)})`)
+          .groupBy(schema.partnerInventory.pharmacyId)
+      : [];
+
+    const countMap: Record<number, number> = {};
+    for (const ic of invCounts) countMap[ic.pharmacyId] = Number(ic.count);
+
+    return c.json({
+      rows: rows.map(r => ({ ...r, passwordHash: undefined, inventoryCount: countMap[r.id] ?? 0 })),
+      total: Number(totalRows[0]?.count ?? 0),
+      page,
+      limit,
+    }, 200);
+  })
+
+  // ── Inventory table ───────────────────────────────────────────────────────
+  .get("/admin/inventory", async (c) => {
+    const page = parseInt(c.req.query("page") ?? "1");
+    const limit = parseInt(c.req.query("limit") ?? "20");
+    const search = c.req.query("search") ?? "";
+    const offset = (page - 1) * limit;
+
+    const where = search
+      ? or(
+          like(schema.partnerInventory.medicineName, `%${search}%`),
+          like(schema.partnerInventory.genericName, `%${search}%`),
+          like(schema.partnerInventory.category, `%${search}%`)
+        )
+      : undefined;
+
+    const selectFields = {
+      id: schema.partnerInventory.id,
+      pharmacyId: schema.partnerInventory.pharmacyId,
+      medicineName: schema.partnerInventory.medicineName,
+      genericName: schema.partnerInventory.genericName,
+      dosage: schema.partnerInventory.dosage,
+      category: schema.partnerInventory.category,
+      mrp: schema.partnerInventory.mrp,
+      sellingPrice: schema.partnerInventory.sellingPrice,
+      stock: schema.partnerInventory.stock,
+      expiryDate: schema.partnerInventory.expiryDate,
+      availability: schema.partnerInventory.availability,
+      createdAt: schema.partnerInventory.createdAt,
+      pharmacyName: schema.partnerPharmacies.pharmacyName,
+    };
+
+    const baseQ = db.select(selectFields)
+      .from(schema.partnerInventory)
+      .leftJoin(schema.partnerPharmacies, eq(schema.partnerInventory.pharmacyId, schema.partnerPharmacies.id));
+
+    const [rows, totalRows] = await Promise.all([
+      (where ? baseQ.where(where) : baseQ).orderBy(desc(schema.partnerInventory.createdAt)).limit(limit).offset(offset),
+      where
+        ? db.select({ count: sql<number>`count(*)` }).from(schema.partnerInventory).where(where)
+        : db.select({ count: sql<number>`count(*)` }).from(schema.partnerInventory),
+    ]);
+
+    return c.json({ rows, total: Number(totalRows[0]?.count ?? 0), page, limit }, 200);
+  })
+
+  // ── Sync consumers (called from sign-up flow) ─────────────────────────────
+  .post("/admin/consumers/sync", async (c) => {
+    // This endpoint is called server-to-server style from sign-up, no admin auth needed
+    const body = await c.req.json();
+    const { fullName, email, authUserId, phone } = body;
+    if (!email || !fullName) return c.json({ error: "Missing fields" }, 400);
+    const existing = await db.select().from(schema.consumers).where(eq(schema.consumers.email, email)).limit(1);
+    if (existing.length) {
+      await db.update(schema.consumers)
+        .set({ lastLogin: new Date(), authUserId: authUserId ?? existing[0].authUserId })
+        .where(eq(schema.consumers.email, email));
+      return c.json({ consumer: existing[0], action: "updated" }, 200);
+    }
+    const [consumer] = await db.insert(schema.consumers).values({
+      fullName, email, phone: phone ?? null, authUserId: authUserId ?? null,
+    }).returning();
+    return c.json({ consumer, action: "created" }, 201);
+  })
+
+  // ── Sync pharmacy owners (called from partner register flow) ──────────────
+  .post("/admin/owners/sync", async (c) => {
+    const body = await c.req.json();
+    const { ownerName, email, phone, pharmacyId } = body;
+    if (!email || !ownerName) return c.json({ error: "Missing fields" }, 400);
+    const existing = await db.select().from(schema.pharmacyOwners).where(eq(schema.pharmacyOwners.email, email)).limit(1);
+    if (existing.length) {
+      await db.update(schema.pharmacyOwners)
+        .set({ pharmacyId: pharmacyId ?? existing[0].pharmacyId })
+        .where(eq(schema.pharmacyOwners.email, email));
+      return c.json({ owner: existing[0], action: "updated" }, 200);
+    }
+    const [owner] = await db.insert(schema.pharmacyOwners).values({
+      ownerName, email, phone: phone ?? null, pharmacyId: pharmacyId ?? null,
+    }).returning();
+    return c.json({ owner, action: "created" }, 201);
+  })
+
+  // ══════════════════════════════════════════════════════════════════
+  //  ORDER ROUTES — Consumer
+  // ══════════════════════════════════════════════════════════════════
+
+  // POST /orders — place an order (consumer must be logged in)
+  .post("/orders", requireAuth, async (c) => {
+    const user = c.get("user") as any;
+    const body = await c.req.json();
+    const { pharmacyId, items, deliveryAddress, notes } = body;
+    // items: Array<{ inventoryId, medicineName, quantity, unitPrice }>
+    if (!pharmacyId || !items?.length || !deliveryAddress) {
+      return c.json({ error: "Missing fields" }, 400);
+    }
+    const subtotal = items.reduce((s: number, it: any) => s + it.unitPrice * it.quantity, 0);
+    const deliveryFee = 20;
+    const total = subtotal + deliveryFee;
+
+    const [order] = await db.insert(schema.orders).values({
+      consumerId: user.id,
+      pharmacyId: Number(pharmacyId),
+      status: "placed",
+      subtotal,
+      deliveryFee,
+      total,
+      deliveryAddress,
+      notes: notes ?? null,
+    }).returning();
+
+    await db.insert(schema.orderItems).values(
+      items.map((it: any) => ({
+        orderId: order.id,
+        inventoryId: it.inventoryId,
+        medicineName: it.medicineName,
+        quantity: it.quantity,
+        unitPrice: it.unitPrice,
+        totalPrice: it.unitPrice * it.quantity,
+      }))
+    );
+
+    await db.insert(schema.deliveryTracking).values({
+      orderId: order.id,
+      status: "placed",
+    });
+
+    return c.json({ order }, 201);
+  })
+
+  // GET /orders — list consumer's orders
+  .get("/orders", requireAuth, async (c) => {
+    const user = c.get("user") as any;
+    const orderList = await db.select().from(schema.orders)
+      .where(eq(schema.orders.consumerId, user.id))
+      .orderBy(sql`${schema.orders.createdAt} DESC`);
+
+    const result = await Promise.all(orderList.map(async (o) => {
+      const items = await db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, o.id));
+      const [pharmacy] = await db.select({
+        id: schema.partnerPharmacies.id,
+        name: schema.partnerPharmacies.pharmacyName,
+        address: schema.partnerPharmacies.address,
+        phone: schema.partnerPharmacies.phone,
+      }).from(schema.partnerPharmacies).where(eq(schema.partnerPharmacies.id, o.pharmacyId)).limit(1);
+      const [tracking] = await db.select().from(schema.deliveryTracking).where(eq(schema.deliveryTracking.orderId, o.id)).limit(1);
+      return { ...o, items, pharmacy: pharmacy ?? null, tracking: tracking ?? null };
+    }));
+
+    return c.json({ orders: result });
+  })
+
+  // GET /orders/:id — single order status
+  .get("/orders/:id", requireAuth, async (c) => {
+    const user = c.get("user") as any;
+    const id = Number(c.req.param("id"));
+    const [order] = await db.select().from(schema.orders)
+      .where(and(eq(schema.orders.id, id), eq(schema.orders.consumerId, user.id))).limit(1);
+    if (!order) return c.json({ error: "Not found" }, 404);
+    const items = await db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, id));
+    const [pharmacy] = await db.select({
+      id: schema.partnerPharmacies.id,
+      name: schema.partnerPharmacies.pharmacyName,
+      address: schema.partnerPharmacies.address,
+      phone: schema.partnerPharmacies.phone,
+    }).from(schema.partnerPharmacies).where(eq(schema.partnerPharmacies.id, order.pharmacyId)).limit(1);
+    const [tracking] = await db.select().from(schema.deliveryTracking).where(eq(schema.deliveryTracking.orderId, id)).limit(1);
+    return c.json({ ...order, items, pharmacy: pharmacy ?? null, tracking: tracking ?? null });
+  })
+
+  // PATCH /orders/:id/cancel — consumer cancel (only if placed)
+  .patch("/orders/:id/cancel", requireAuth, async (c) => {
+    const user = c.get("user") as any;
+    const id = Number(c.req.param("id"));
+    const [order] = await db.select().from(schema.orders)
+      .where(and(eq(schema.orders.id, id), eq(schema.orders.consumerId, user.id))).limit(1);
+    if (!order) return c.json({ error: "Not found" }, 404);
+    if (order.status !== "placed") return c.json({ error: "Cannot cancel — order already being processed" }, 400);
+    await db.update(schema.orders).set({ status: "cancelled", updatedAt: new Date().toISOString() }).where(eq(schema.orders.id, id));
+    await db.update(schema.deliveryTracking).set({ status: "cancelled", cancelledAt: new Date().toISOString() }).where(eq(schema.deliveryTracking.orderId, id));
+    return c.json({ ok: true });
+  })
+
+  // ══════════════════════════════════════════════════════════════════
+  //  ORDER ROUTES — Partner/Pharmacy
+  // ══════════════════════════════════════════════════════════════════
+
+  // GET /partner/orders — pharmacy sees incoming orders
+  .get("/partner/orders", requirePartner, async (c) => {
+    const partner = c.get("partner") as any;
+    const orderList = await db.select().from(schema.orders)
+      .where(eq(schema.orders.pharmacyId, partner.id))
+      .orderBy(sql`${schema.orders.createdAt} DESC`);
+
+    const result = await Promise.all(orderList.map(async (o) => {
+      const items = await db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, o.id));
+      const [tracking] = await db.select().from(schema.deliveryTracking).where(eq(schema.deliveryTracking.orderId, o.id)).limit(1);
+      return { ...o, items, tracking: tracking ?? null };
+    }));
+
+    return c.json({ orders: result });
+  })
+
+  // PATCH /partner/orders/:id/status — update order status
+  .patch("/partner/orders/:id/status", requirePartner, async (c) => {
+    const partner = c.get("partner") as any;
+    const id = Number(c.req.param("id"));
+    const body = await c.req.json();
+    const { status, rejectionReason, deliveryBoyName, deliveryBoyPhone } = body;
+
+    const VALID = ["accepted","rejected","preparing","assigned","on_the_way","delivered"];
+    if (!VALID.includes(status)) return c.json({ error: "Invalid status" }, 400);
+
+    const [order] = await db.select().from(schema.orders)
+      .where(and(eq(schema.orders.id, id), eq(schema.orders.pharmacyId, partner.id))).limit(1);
+    if (!order) return c.json({ error: "Not found" }, 404);
+
+    const now = new Date().toISOString();
+    const orderUpdate: any = { status, updatedAt: now };
+    if (deliveryBoyName) orderUpdate.deliveryBoyName = deliveryBoyName;
+    if (deliveryBoyPhone) orderUpdate.deliveryBoyPhone = deliveryBoyPhone;
+
+    await db.update(schema.orders).set(orderUpdate).where(eq(schema.orders.id, id));
+
+    const trackingUpdate: any = { status };
+    if (status === "accepted")   trackingUpdate.acceptedAt = now;
+    if (status === "preparing")  trackingUpdate.preparingAt = now;
+    if (status === "assigned")   trackingUpdate.assignedAt = now;
+    if (status === "on_the_way") trackingUpdate.onTheWayAt = now;
+    if (status === "delivered")  trackingUpdate.deliveredAt = now;
+    if (status === "rejected")   { trackingUpdate.rejectedAt = now; trackingUpdate.rejectionReason = rejectionReason ?? null; }
+
+    await db.update(schema.deliveryTracking).set(trackingUpdate).where(eq(schema.deliveryTracking.orderId, id));
+    return c.json({ ok: true, status });
   });
 
 export type AppType = typeof app;

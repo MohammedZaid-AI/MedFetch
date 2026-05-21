@@ -1,6 +1,8 @@
 import { Route, Switch, useLocation } from "wouter";
 import { PillNav } from "./components/pill-nav";
 import { ProtectedRoute } from "./components/protected-route";
+import { AdminProtectedRoute } from "./components/admin-protected-route";
+import { PartnerProtectedRoute } from "./components/partner-protected-route";
 
 import LandingPage from "./pages/index";
 import ComparePage from "./pages/compare";
@@ -11,6 +13,13 @@ import ProfilePage from "./pages/profile";
 import SignInPage from "./pages/sign-in";
 import SignUpPage from "./pages/sign-up";
 
+// Admin portal
+import AdminOverviewPage from "./pages/admin/index";
+import AdminConsumersPage from "./pages/admin/consumers";
+import AdminOwnersPage from "./pages/admin/owners";
+import AdminPharmaciesPage from "./pages/admin/pharmacies";
+import AdminInventoryPage from "./pages/admin/inventory";
+
 // Partner portal
 import PartnerLandingPage from "./pages/partner/index";
 import PartnerLoginPage from "./pages/partner/login";
@@ -18,14 +27,17 @@ import PartnerDashboardPage from "./pages/partner/dashboard";
 import PartnerInventoryPage from "./pages/partner/inventory";
 import PartnerAnalyticsPage from "./pages/partner/analytics";
 import PartnerSettingsPage from "./pages/partner/settings";
+import PartnerOrdersPage from "./pages/partner/orders";
 
 export default function App() {
   const [loc] = useLocation();
   const isPartner = loc.startsWith("/partner");
+  const isAdmin = loc.startsWith("/admin");
 
   return (
     <>
-      {!isPartner && <PillNav />}
+      {!isPartner && !isAdmin && <PillNav />}
+
       <main>
         <Switch>
           {/* ── Consumer routes ── */}
@@ -51,14 +63,42 @@ export default function App() {
           <Route path="/sign-in" component={SignInPage} />
           <Route path="/sign-up" component={SignUpPage} />
 
+          {/* ── Admin portal routes — ALL guarded by AdminProtectedRoute ── */}
+          <Route path="/admin">
+            <AdminProtectedRoute><AdminOverviewPage /></AdminProtectedRoute>
+          </Route>
+          <Route path="/admin/consumers">
+            <AdminProtectedRoute><AdminConsumersPage /></AdminProtectedRoute>
+          </Route>
+          <Route path="/admin/owners">
+            <AdminProtectedRoute><AdminOwnersPage /></AdminProtectedRoute>
+          </Route>
+          <Route path="/admin/pharmacies">
+            <AdminProtectedRoute><AdminPharmaciesPage /></AdminProtectedRoute>
+          </Route>
+          <Route path="/admin/inventory">
+            <AdminProtectedRoute><AdminInventoryPage /></AdminProtectedRoute>
+          </Route>
+
           {/* ── Partner portal routes ── */}
           <Route path="/partner" component={PartnerLandingPage} />
           <Route path="/partner/login" component={PartnerLoginPage} />
           <Route path="/partner/register" component={PartnerLoginPage} />
-          <Route path="/partner/dashboard" component={PartnerDashboardPage} />
-          <Route path="/partner/inventory" component={PartnerInventoryPage} />
-          <Route path="/partner/analytics" component={PartnerAnalyticsPage} />
-          <Route path="/partner/settings" component={PartnerSettingsPage} />
+          <Route path="/partner/dashboard">
+            <PartnerProtectedRoute><PartnerDashboardPage /></PartnerProtectedRoute>
+          </Route>
+          <Route path="/partner/inventory">
+            <PartnerProtectedRoute><PartnerInventoryPage /></PartnerProtectedRoute>
+          </Route>
+          <Route path="/partner/orders">
+            <PartnerProtectedRoute><PartnerOrdersPage /></PartnerProtectedRoute>
+          </Route>
+          <Route path="/partner/analytics">
+            <PartnerProtectedRoute><PartnerAnalyticsPage /></PartnerProtectedRoute>
+          </Route>
+          <Route path="/partner/settings">
+            <PartnerProtectedRoute><PartnerSettingsPage /></PartnerProtectedRoute>
+          </Route>
 
           {/* ── 404 ── */}
           <Route>

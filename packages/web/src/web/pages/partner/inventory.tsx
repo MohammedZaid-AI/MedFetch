@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, memo } from "react";
 import { useLocation } from "wouter";
 import { PartnerLayout } from "../../components/partner-layout";
-import { partnerFetch, isPartnerAuthed } from "../../lib/partner-auth";
+import { partnerFetch } from "../../lib/partner-auth";
 import { Plus, Pencil, Trash2, Search, X, Loader, Package, ChevronDown, ChevronUp, Save, Zap, CheckCircle } from "lucide-react";
 
 const CATEGORIES = [
@@ -324,7 +324,7 @@ export default function PartnerInventoryPage() {
   const prefillHandled = useRef(false);
 
   useEffect(() => {
-    if (!isPartnerAuthed()) { navigate("/partner/login"); return; }
+    // Auth guard handled by PartnerProtectedRoute in app.tsx
     partnerFetch("/api/partner/inventory")
       .then(r => r.json())
       .then(d => {

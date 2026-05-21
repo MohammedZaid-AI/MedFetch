@@ -1,7 +1,7 @@
 import { useLocation, Link } from "wouter";
 import { authClient, clearToken } from "../lib/auth";
-import { useState } from "react";
-import { Menu, X } from "lucide-react";
+import { useState, useEffect } from "react";
+import { Menu, X, MapPin } from "lucide-react";
 
 const PROTECTED = ["/compare", "/upload", "/generics", "/dashboard"];
 
@@ -18,6 +18,23 @@ export function PillNav() {
   const { data: session } = authClient.useSession();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [locationCity, setLocationCity] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem("medfetch_user_location");
+      if (stored) setLocationCity(JSON.parse(stored)?.city ?? null);
+    } catch {}
+    // Re-read if location changes (e.g. user sets it on compare page)
+    const handler = () => {
+      try {
+        const stored = localStorage.getItem("medfetch_user_location");
+        setLocationCity(stored ? JSON.parse(stored)?.city ?? null : null);
+      } catch {}
+    };
+    window.addEventListener("storage", handler);
+    return () => window.removeEventListener("storage", handler);
+  }, []);
 
   const handleSignOut = async () => {
     setSigningOut(true);
@@ -83,6 +100,24 @@ export function PillNav() {
 
           {/* Right side */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            {locationCity && (
+              <Link href="/compare">
+                <div style={{
+                  display: 'flex', alignItems: 'center', gap: 5,
+                  padding: '5px 10px', border: '2px solid #111',
+                  background: '#fff', fontSize: 11, fontWeight: 700,
+                  color: '#111', cursor: 'pointer', letterSpacing: '0.01em',
+                  boxShadow: '2px 2px 0 #111',
+                  transition: 'transform 0.15s, box-shadow 0.15s',
+                }}
+                onMouseOver={e => { const el = e.currentTarget as HTMLElement; el.style.transform = 'translate(-1px,-1px)'; el.style.boxShadow = '4px 4px 0 #111'; el.style.background = '#FACC15'; }}
+                onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ''; el.style.boxShadow = '2px 2px 0 #111'; el.style.background = '#fff'; }}
+                >
+                  <MapPin size={10} />
+                  {locationCity}
+                </div>
+              </Link>
+            )}
             {session ? (
               <>
                 <Link href="/dashboard">

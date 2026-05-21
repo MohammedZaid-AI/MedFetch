@@ -24,6 +24,14 @@ export default function SignUpPage() {
         setError(res.error.message ?? "Failed to create account.");
       } else {
         if (res.data) captureToken({ response: new Response() });
+        // Sync to consumers table for admin visibility
+        try {
+          await fetch("/api/admin/consumers/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fullName: name, email, authUserId: res.data?.user?.id ?? null }),
+          });
+        } catch {}
         navigate(redirectTo);
       }
     } catch {

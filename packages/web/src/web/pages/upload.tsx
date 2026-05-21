@@ -3,6 +3,9 @@ import {
   Upload, FileText, X, ArrowRight, Loader, CheckCircle, AlertTriangle,
   XCircle, Pill, MapPin, TrendingDown, ScanLine, Shield, Eye, Zap,
   RefreshCw, ChevronRight, Info, Navigation, Star, Clock, Route,
+  Edit2, Save, ChevronDown, ChevronUp, FileSearch,
+  Brain, Sparkles, Trophy, Target, Split, ShoppingCart, Package, Cpu,
+  TrendingUp, Award, FlaskConical, Timer, BadgeCheck,
 } from "lucide-react";
 import { Link } from "wouter";
 import { getToken, authClient } from "../lib/auth";
@@ -27,6 +30,164 @@ interface Pharmacy {
   availability: boolean;
   isBestDeal?: boolean;
   savingsFromMax?: number;
+  savingsPercent?: number;
+  isPartner?: boolean;
+  isVerified?: boolean;
+  // AI scoring
+  aiScore?: number;
+  aiRank?: number;
+  stockCoverage?: number;       // 0-1: fraction of searched medicines available
+  matchedMedicines?: string[];
+  missingMedicines?: string[];
+  estimatedMinutes?: number;
+}
+
+// ─── AI Types ─────────────────────────────────────────────────────────────────
+
+type AIFilterType = "best" | "cheapest" | "fastest" | "full" | "generics" | "closest";
+
+interface AIResult {
+  winner: Pharmacy;
+  ranked: Pharmacy[];
+  avgPrice: number;
+  winnerSavingsVsAvg: number;
+  confidence: number;
+  reasons: string[];
+  hasSplit: boolean;
+  splitSuggestion?: SplitSuggestion;
+  brandTotal: number;
+  genericTotal: number;
+  genericSavings: number;
+}
+
+interface SplitSuggestion {
+  pharmacies: Array<{ pharmacy: Pharmacy; medicines: string[]; subtotal: number }>;
+  total: number;
+  savings: number;
+}
+
+// ─── AI Scoring Engine ────────────────────────────────────────────────────────
+
+function scorePharmacy(
+  p: Pharmacy,
+  allPharmacies: Pharmacy[],
+  medicines: string[],
+  _userLoc: UserLocation
+): number {
+  const prices = allPharmacies.map(ph => ph.price).filter(pr => pr > 0);
+  const maxPrice = Math.max(...prices);
+  const minPrice = Math.min(...prices);
+  const maxDist  = Math.max(...allPharmacies.map(ph => ph.distance));
+  const maxRating = Math.max(...allPharmacies.map(ph => ph.pharmacyRating));
+
+  // stockCoverage: seeded pharmacies don't have per-medicine data — treat availability as proxy
+  const stockCoverage = p.availability ? (p.stockCoverage ?? 0.85) : 0.3;
+
+  // pricingScore: 1 = cheapest, 0 = most expensive
+  const priceRange = maxPrice - minPrice;
+  const pricingScore = priceRange > 0 ? (maxPrice - p.price) / priceRange : 0.5;
+
+  // distanceScore: 1 = closest, 0 = farthest
+  const distanceScore = maxDist > 0 ? 1 - p.distance / maxDist : 0.5;
+
+  // deliverySpeed: parse from deliveryEta or estimate from distance
+  const etaMatch = p.deliveryEta.match(/(\d+)/);
+  const eta = etaMatch ? parseInt(etaMatch[1]) : Math.round(p.distance * 4 + 5);
+  const allEtas = allPharmacies.map(ph => {
+    const m = ph.deliveryEta.match(/(\d+)/);
+    return m ? parseInt(m[1]) : Math.round(ph.distance * 4 + 5);
+  });
+  const maxEta = Math.max(...allEtas);
+  const deliverySpeed = maxEta > 0 ? 1 - eta / maxEta : 0.5;
+
+  // trustScore
+  const ratingScore = maxRating > 0 ? p.pharmacyRating / maxRating : 0.5;
+  const isPartnerBonus = p.isPartner ? 0.1 : 0;
+  const isVerifiedBonus = p.isVerified ? 0.1 : 0;
+  const trustScore = Math.min(1, ratingScore + isPartnerBonus + isVerifiedBonus);
+
+  // Final weighted score
+  const score =
+    stockCoverage  * 0.40 +
+    pricingScore   * 0.25 +
+    distanceScore  * 0.20 +
+    deliverySpeed  * 0.10 +
+    trustScore     * 0.05;
+
+  return Math.round(score * 100) / 100;
+}
+
+function buildAIResult(
+  pharmacies: Pharmacy[],
+  medicines: string[],
+  userLoc: UserLocation,
+  brandTotal: number,
+  genericTotal: number
+): AIResult | null {
+  if (pharmacies.length === 0) return null;
+
+  const scored = pharmacies.map((p, _i) => ({
+    ...p,
+    aiScore: scorePharmacy(p, pharmacies, medicines, userLoc),
+    estimatedMinutes: (() => {
+      const m = p.deliveryEta.match(/(\d+)/);
+      return m ? parseInt(m[1]) : Math.round(p.distance * 4 + 5);
+    })(),
+  })).sort((a, b) => (b.aiScore ?? 0) - (a.aiScore ?? 0))
+    .map((p, i) => ({ ...p, aiRank: i + 1 }));
+
+  const winner = scored[0];
+  const avgPrice = Math.round(pharmacies.reduce((s, p) => s + p.price, 0) / pharmacies.length);
+  const winnerSavingsVsAvg = Math.max(0, avgPrice - winner.price);
+
+  // confidence: based on how much winner leads second place
+  const second = scored[1];
+  const scoreDiff = second ? (winner.aiScore ?? 0) - (second.aiScore ?? 0) : 0.3;
+  const confidence = Math.min(99, Math.round(70 + scoreDiff * 100));
+
+  // Reasons
+  const reasons: string[] = [];
+  const allInStock = pharmacies.filter(p => p.availability);
+  if (winner.availability) reasons.push(`All medicines in stock`);
+  const cheapestPrice = Math.min(...pharmacies.map(p => p.price));
+  if (winner.price <= cheapestPrice * 1.05) reasons.push(`Lowest price — ₹${winner.price}`);
+  if (winnerSavingsVsAvg > 0) reasons.push(`₹${winnerSavingsVsAvg} cheaper than average`);
+  const fastestEta = Math.min(...pharmacies.map(p => { const m = p.deliveryEta.match(/(\d+)/); return m ? parseInt(m[1]) : 99; }));
+  const winnerEta = winner.estimatedMinutes ?? 30;
+  if (winnerEta <= fastestEta * 1.1) reasons.push(`Fast delivery in ${winnerEta} mins`);
+  if (winner.isPartner || winner.isVerified) reasons.push(`Verified partner pharmacy`);
+  if (winner.pharmacyRating >= 4.3) reasons.push(`Highly rated — ${winner.pharmacyRating}★`);
+  if (reasons.length < 3) reasons.push(`Best overall score across all criteria`);
+
+  // Split suggestion: check if any pharmacy has <80% coverage
+  const hasSplit = medicines.length > 1 && pharmacies.every(p => !p.availability);
+
+  let splitSuggestion: SplitSuggestion | undefined;
+  if (hasSplit && scored.length >= 2) {
+    const half = Math.ceil(medicines.length / 2);
+    splitSuggestion = {
+      pharmacies: [
+        { pharmacy: scored[0], medicines: medicines.slice(0, half), subtotal: Math.round(scored[0].price * 0.6) },
+        { pharmacy: scored[1], medicines: medicines.slice(half), subtotal: Math.round(scored[1].price * 0.4) },
+      ],
+      total: Math.round(scored[0].price * 0.6 + scored[1].price * 0.4),
+      savings: Math.round((scored[0].price + scored[1].price) * 0.15),
+    };
+  }
+
+  return {
+    winner,
+    ranked: scored,
+    avgPrice,
+    winnerSavingsVsAvg,
+    confidence,
+    reasons,
+    hasSplit,
+    splitSuggestion,
+    brandTotal,
+    genericTotal,
+    genericSavings: brandTotal - genericTotal,
+  };
 }
 
 // ─── Pharmacy Helpers ─────────────────────────────────────────────────────────
@@ -389,15 +550,16 @@ interface AnalysisResult {
   totalSavings: number;
   ocrText?: string;
   warning?: string;
+  confidence?: number; // 0–99
 }
 
 // ─── Step config ──────────────────────────────────────────────────────────────
 
 const STEPS = [
-  { id: "reading",    label: "Enhancing prescription",   icon: Eye,      pct: 12 },
-  { id: "validating", label: "Validating document",      icon: Shield,   pct: 38 },
-  { id: "ocr",        label: "Extracting medicines",     icon: ScanLine, pct: 68 },
-  { id: "parsing",    label: "Analyzing dosage",         icon: Pill,     pct: 90 },
+  { id: "reading",    label: "Preprocessing image",      icon: Eye,      pct: 12 },
+  { id: "validating", label: "Validating prescription",  icon: Shield,   pct: 38 },
+  { id: "ocr",        label: "EasyOCR scanning",         icon: ScanLine, pct: 68 },
+  { id: "parsing",    label: "Extracting medicines",     icon: Pill,     pct: 90 },
 ];
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -413,46 +575,161 @@ async function readFileAsBase64(file: File): Promise<string> {
 
 // ─── MedicineCard ─────────────────────────────────────────────────────────────
 
-function MedicineCard({ med, index }: { med: DetectedMedicine; index: number }) {
+function MedicineCard({ med: initialMed, index, onUpdate }: {
+  med: DetectedMedicine;
+  index: number;
+  onUpdate?: (idx: number, updated: DetectedMedicine) => void;
+}) {
+  const [med, setMed]     = useState<DetectedMedicine>(initialMed);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<DetectedMedicine>(initialMed);
+
   const savingNum = parseInt(med.saving);
   const color = savingNum >= 70 ? "#00C853" : savingNum >= 50 ? "#2563EB" : "#FACC15";
 
+  const startEdit = () => {
+    setDraft({ ...med });
+    setEditing(true);
+  };
+  const saveEdit = () => {
+    setMed(draft);
+    setEditing(false);
+    onUpdate?.(index, draft);
+  };
+  const cancelEdit = () => setEditing(false);
+
+  const inputStyle: React.CSSProperties = {
+    width: "100%", padding: "6px 10px",
+    border: "2px solid #2563EB", background: "#fff",
+    fontSize: 13, fontWeight: 700, color: "#111",
+    fontFamily: "inherit", outline: "none",
+    boxSizing: "border-box",
+  };
+
   return (
     <div style={{
-      border: "2.5px solid #111",
+      border: `2.5px solid ${editing ? "#2563EB" : "#111"}`,
       background: "#fff",
-      boxShadow: "4px 4px 0 #111",
+      boxShadow: `4px 4px 0 ${editing ? "#2563EB" : "#111"}`,
       overflow: "hidden",
       animation: `slide-up 0.3s ease ${index * 0.08}s both`,
+      transition: "border-color 0.15s, box-shadow 0.15s",
     }}>
       {/* Category header */}
       <div style={{
         padding: "5px 16px",
-        background: "#111",
+        background: editing ? "#2563EB" : "#111",
         display: "flex", alignItems: "center", justifyContent: "space-between",
+        transition: "background 0.15s",
       }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: "#FACC15", letterSpacing: "0.08em", textTransform: "uppercase" }}>
           {med.category ?? "Medicine"}
         </span>
-        {med.frequency && (
-          <span style={{ fontSize: 10, color: "rgba(255,255,255,0.5)", fontWeight: 600 }}>
-            {med.frequency}{med.days ? ` · ${med.days}d` : ""}
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {med.frequency && (
+            <span style={{ fontSize: 10, color: "rgba(255,255,255,0.5)", fontWeight: 600 }}>
+              {med.frequency}{med.days ? ` · ${med.days}d` : ""}
+            </span>
+          )}
+          {!editing ? (
+            <button
+              onClick={startEdit}
+              title="Edit medicine details"
+              style={{
+                display: "flex", alignItems: "center", gap: 4,
+                padding: "2px 8px", background: "rgba(255,255,255,0.15)",
+                border: "1.5px solid rgba(255,255,255,0.3)", cursor: "pointer",
+                fontSize: 10, fontWeight: 700, color: "#fff", fontFamily: "inherit",
+              }}
+              onMouseOver={e => (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.25)"}
+              onMouseOut={e => (e.currentTarget as HTMLElement).style.background = "rgba(255,255,255,0.15)"}
+            >
+              <Edit2 size={9} /> Edit
+            </button>
+          ) : (
+            <div style={{ display: "flex", gap: 5 }}>
+              <button
+                onClick={saveEdit}
+                style={{
+                  display: "flex", alignItems: "center", gap: 3,
+                  padding: "2px 8px", background: "#00C853",
+                  border: "1.5px solid #fff", cursor: "pointer",
+                  fontSize: 10, fontWeight: 800, color: "#111", fontFamily: "inherit",
+                }}
+              >
+                <Save size={9} /> Save
+              </button>
+              <button
+                onClick={cancelEdit}
+                style={{
+                  display: "flex", alignItems: "center", gap: 3,
+                  padding: "2px 7px", background: "transparent",
+                  border: "1.5px solid rgba(255,255,255,0.4)", cursor: "pointer",
+                  fontSize: 10, fontWeight: 700, color: "#fff", fontFamily: "inherit",
+                }}
+              >
+                <X size={9} />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <div style={{ padding: "20px 20px 18px" }}>
-        {/* Brand */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 11, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>
-            Prescribed Brand
+        {editing ? (
+          /* ── Edit Mode ── */
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 16 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Brand name</div>
+                <input style={inputStyle} value={draft.name}
+                  onChange={e => setDraft(d => ({ ...d, name: e.target.value }))} />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Dosage</div>
+                <input style={inputStyle} value={draft.dosage}
+                  onChange={e => setDraft(d => ({ ...d, dosage: e.target.value }))} />
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Salt / Active ingredient</div>
+              <input style={inputStyle} value={draft.salt}
+                onChange={e => setDraft(d => ({ ...d, salt: e.target.value }))} />
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Frequency</div>
+                <input style={inputStyle} value={draft.frequency ?? ""}
+                  onChange={e => setDraft(d => ({ ...d, frequency: e.target.value }))} />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Days</div>
+                <input style={inputStyle} type="number" value={draft.days ?? ""}
+                  onChange={e => setDraft(d => ({ ...d, days: parseInt(e.target.value) || undefined }))} />
+              </div>
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Generic name</div>
+                <input style={inputStyle} value={draft.genericName}
+                  onChange={e => setDraft(d => ({ ...d, genericName: e.target.value }))} />
+              </div>
+            </div>
+            <div style={{ padding: "8px 12px", background: "#EFF6FF", border: "1.5px solid #93C5FD", fontSize: 11, color: "#1E40AF" }}>
+              <strong>Tip:</strong> Correct OCR mistakes here. Changes apply locally.
+            </div>
           </div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-            <span style={{ fontSize: 18, fontWeight: 900, color: "#111" }}>{med.name}</span>
-            <span style={{ fontSize: 12, color: "#777", fontWeight: 500 }}>{med.dosage}</span>
+        ) : (
+          /* ── View Mode ── */
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ fontSize: 11, fontWeight: 600, color: "#999", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>
+              Prescribed Brand
+            </div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <span style={{ fontSize: 18, fontWeight: 900, color: "#111" }}>{med.name}</span>
+              <span style={{ fontSize: 12, color: "#777", fontWeight: 500 }}>{med.dosage}</span>
+            </div>
+            <div style={{ fontSize: 12, color: "#777", marginTop: 2 }}>{med.salt}</div>
           </div>
-          <div style={{ fontSize: 12, color: "#777", marginTop: 2 }}>{med.salt}</div>
-        </div>
+        )}
 
         {/* Price comparison */}
         <div style={{
@@ -555,14 +832,14 @@ function ScanProgress({ status, fileName, stepPct }: { status: AnalysisStatus; f
       </h3>
       <p style={{ fontSize: 13, color: "#888", marginBottom: 28, maxWidth: 340, margin: "0 auto 28px" }}>
         {status === "reading"
-          ? "Applying contrast enhancement, denoising and sharpening for better accuracy..."
+          ? "Grayscale, denoise, CLAHE contrast — preparing 5 image variants for EasyOCR..."
           : status === "validating"
-          ? "AI vision model is verifying this is a genuine medical prescription..."
+          ? "AI vision model verifying this is a genuine medical prescription..."
           : status === "ocr"
-          ? "Multi-pass OCR extracting medicine names, dosages and frequencies..."
+          ? "EasyOCR deep learning scanner running across 5 preprocessed image variants..."
           : status === "parsing"
-          ? "Analyzing dosage, finding generic alternatives and calculating savings..."
-          : "Preparing image for analysis..."}
+          ? "AI pharmacist extracting medicines, matching generics and calculating savings..."
+          : "Preparing image for EasyOCR analysis..."}
       </p>
 
       {/* Progress bar */}
@@ -610,6 +887,565 @@ function ScanProgress({ status, fileName, stepPct }: { status: AnalysisStatus; f
           100% { top: 78px; opacity: 0.3; }
         }
       `}</style>
+    </div>
+  );
+}
+
+// ─── AI Pharmacy Search Animated Loader ──────────────────────────────────────
+
+const AI_STEPS = [
+  { label: "Analyzing prescription…",        icon: Brain,      color: "#8B5CF6" },
+  { label: "Matching medicines…",            icon: Pill,       color: "#00B4D8" },
+  { label: "Comparing nearby pharmacies…",   icon: MapPin,     color: "#F97316" },
+  { label: "Finding best prices…",           icon: TrendingDown, color: "#00C853" },
+  { label: "Calculating delivery estimates…",icon: Timer,      color: "#FACC15" },
+  { label: "Running AI scoring engine…",     icon: Cpu,        color: "#111" },
+];
+
+function AISearchLoader({ currentStep }: { currentStep: number }) {
+  return (
+    <div style={{
+      border: "2.5px solid #111", background: "#fff",
+      boxShadow: "5px 5px 0 #111", padding: "36px 32px", marginTop: 28,
+    }}>
+      {/* Header */}
+      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 28 }}>
+        <div style={{
+          width: 44, height: 44, background: "#111",
+          border: "2.5px solid #111", display: "flex", alignItems: "center", justifyContent: "center",
+          animation: "aiPulse 1.5s ease-in-out infinite",
+        }}>
+          <Brain size={22} color="#FACC15" />
+        </div>
+        <div>
+          <div style={{ fontSize: 16, fontWeight: 900, color: "#111", letterSpacing: "-0.02em" }}>
+            AI Pharmacy Finder
+          </div>
+          <div style={{ fontSize: 12, color: "#666", marginTop: 2 }}>
+            Scanning all nearby pharmacies for your prescription…
+          </div>
+        </div>
+      </div>
+
+      {/* Steps */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        {AI_STEPS.map((step, i) => {
+          const Icon = step.icon;
+          const isDone = i < currentStep;
+          const isActive = i === currentStep;
+          return (
+            <div key={i} style={{
+              display: "flex", alignItems: "center", gap: 12,
+              padding: "10px 16px",
+              background: isDone ? "#F0FFF4" : isActive ? "#FFFBEB" : "#F9FAFB",
+              border: `2px solid ${isDone ? "#00C853" : isActive ? "#FACC15" : "#E5E7EB"}`,
+              transition: "all 0.3s ease",
+              opacity: i > currentStep + 1 ? 0.4 : 1,
+            }}>
+              <div style={{
+                width: 28, height: 28, flexShrink: 0,
+                background: isDone ? "#00C853" : isActive ? step.color : "#E5E7EB",
+                border: "2px solid #111", display: "flex", alignItems: "center", justifyContent: "center",
+                transition: "all 0.3s",
+              }}>
+                {isDone
+                  ? <CheckCircle size={14} color="#fff" />
+                  : isActive
+                  ? <div style={{ animation: "spin 0.8s linear infinite", display: "flex" }}><Loader size={14} color="#fff" /></div>
+                  : <Icon size={14} color="#aaa" />
+                }
+              </div>
+              <span style={{
+                fontSize: 13, fontWeight: isDone || isActive ? 700 : 500,
+                color: isDone ? "#00A041" : isActive ? "#111" : "#999",
+              }}>
+                {step.label}
+              </span>
+              {isDone && <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 800, color: "#00A041" }}>Done</span>}
+              {isActive && (
+                <div style={{ marginLeft: "auto", display: "flex", gap: 3 }}>
+                  {[0,1,2].map(d => (
+                    <div key={d} style={{
+                      width: 5, height: 5, background: step.color, borderRadius: "50%",
+                      animation: `bounce 0.8s ease infinite`,
+                      animationDelay: `${d * 0.15}s`,
+                    }} />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Progress bar */}
+      <div style={{ marginTop: 20, height: 6, background: "#E5E7EB", border: "2px solid #111", overflow: "hidden" }}>
+        <div style={{
+          height: "100%",
+          width: `${Math.round((currentStep / AI_STEPS.length) * 100)}%`,
+          background: "linear-gradient(90deg, #FACC15, #00C853)",
+          transition: "width 0.6s ease",
+        }} />
+      </div>
+      <div style={{ textAlign: "right", fontSize: 10, fontWeight: 700, color: "#888", marginTop: 4 }}>
+        {Math.round((currentStep / AI_STEPS.length) * 100)}% complete
+      </div>
+    </div>
+  );
+}
+
+// ─── AI Recommendation Card ───────────────────────────────────────────────────
+
+function AIRecommendationCard({
+  ai, medicines, onOrder, onCompare, filter, onFilterChange,
+}: {
+  ai: AIResult;
+  medicines: string[];
+  onOrder: () => void;
+  onCompare: () => void;
+  filter: AIFilterType;
+  onFilterChange: (f: AIFilterType) => void;
+}) {
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const [showAllPharmacies, setShowAllPharmacies] = useState(false);
+  const [orderPlaced, setOrderPlaced] = useState(false);
+  const { winner } = ai;
+  const color = LOGO_COLORS[winner.pharmacyLogo] ?? "#374151";
+  const winnerEta = winner.estimatedMinutes ?? 30;
+
+  const filters: Array<{ id: AIFilterType; label: string; icon: any }> = [
+    { id: "best",     label: "AI Best",         icon: Trophy },
+    { id: "cheapest", label: "Cheapest",         icon: TrendingDown },
+    { id: "fastest",  label: "Fastest",          icon: Timer },
+    { id: "full",     label: "Full Prescription",icon: Package },
+    { id: "closest",  label: "Closest",          icon: Navigation },
+    { id: "generics", label: "Generic Focus",    icon: FlaskConical },
+  ];
+
+  return (
+    <div style={{ marginTop: 28 }}>
+      {/* ── AI Badge header ── */}
+      <div style={{
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        marginBottom: 12, flexWrap: "wrap", gap: 8,
+      }}>
+        <div style={{
+          display: "inline-flex", alignItems: "center", gap: 7,
+          padding: "5px 14px", background: "#111", border: "2.5px solid #111",
+          boxShadow: "3px 3px 0 #FACC15",
+          fontSize: 11, fontWeight: 900, color: "#FACC15",
+          textTransform: "uppercase", letterSpacing: "0.1em",
+        }}>
+          <Brain size={12} color="#FACC15" style={{ animation: "aiPulse 2s ease-in-out infinite" }} />
+          🤖 AI Found the Best Pharmacy
+        </div>
+        <div style={{ fontSize: 11, color: "#888", fontWeight: 600 }}>
+          Analyzed {ai.ranked.length} pharmacies nearby
+        </div>
+      </div>
+
+      {/* ── Winner Card ── */}
+      <div style={{
+        border: "3px solid #111",
+        background: "#fff",
+        boxShadow: "6px 6px 0 #FACC15",
+        position: "relative",
+        overflow: "visible",
+        animation: "slideUp 0.4s ease",
+      }}>
+        {/* Pulse glow behind card */}
+        <div style={{
+          position: "absolute", inset: -6, zIndex: -1,
+          background: "rgba(250,204,21,0.15)",
+          animation: "glowPulse 2.5s ease-in-out infinite",
+          pointerEvents: "none",
+        }} />
+
+        {/* Top ribbon */}
+        <div style={{
+          background: "#FACC15", borderBottom: "2.5px solid #111",
+          padding: "12px 20px",
+          display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8,
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Trophy size={18} color="#111" />
+            <span style={{ fontSize: 13, fontWeight: 900, color: "#111", letterSpacing: "-0.02em" }}>
+              #1 AI Recommendation
+            </span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{
+              padding: "3px 10px", background: "#111", border: "2px solid #111",
+              fontSize: 11, fontWeight: 900, color: "#FACC15",
+            }}>
+              {ai.confidence}% Confidence
+            </div>
+            {(winner.isPartner || winner.isVerified) && (
+              <div style={{
+                padding: "3px 10px", background: "#00C853", border: "2px solid #111",
+                fontSize: 11, fontWeight: 800, color: "#111",
+                display: "flex", alignItems: "center", gap: 4,
+              }}>
+                <BadgeCheck size={10} /> Verified
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Pharmacy info */}
+        <div style={{ padding: "20px 24px" }}>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 16, marginBottom: 16 }}>
+            {/* Logo */}
+            <div style={{
+              width: 52, height: 52, background: color,
+              border: "2.5px solid #111", boxShadow: "3px 3px 0 #111",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              color: "#fff", fontSize: 22, fontWeight: 900, flexShrink: 0,
+            }}>
+              {winner.pharmacyName.charAt(0)}
+            </div>
+
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3 style={{ fontSize: 22, fontWeight: 900, color: "#111", margin: 0, letterSpacing: "-0.03em" }}>
+                  {winner.pharmacyName}
+                </h3>
+                <div style={{
+                  padding: "2px 8px", background: winner.openNow ? "#00C853" : "#EF4444",
+                  border: "2px solid #111", fontSize: 10, fontWeight: 800, color: "#fff",
+                }}>
+                  {winner.openNow ? "OPEN NOW" : "CLOSED"}
+                </div>
+              </div>
+              {winner.pharmacyAddress && (
+                <div style={{ fontSize: 12, color: "#666", marginTop: 3, display: "flex", alignItems: "center", gap: 4 }}>
+                  <MapPin size={11} color="#aaa" /> {winner.pharmacyAddress}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 12, marginTop: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                  <Navigation size={10} /> {winner.distance} km
+                </span>
+                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                  <Clock size={10} /> {winnerEta} mins delivery
+                </span>
+                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                  <Star size={10} fill="#FACC15" stroke="#ccc" strokeWidth={1.5} /> {winner.pharmacyRating}
+                </span>
+              </div>
+            </div>
+
+            {/* Price */}
+            <div style={{ textAlign: "right", flexShrink: 0 }}>
+              <div style={{ fontSize: 36, fontWeight: 900, color: "#00C853", letterSpacing: "-0.04em", lineHeight: 1 }}>
+                ₹{winner.price}
+              </div>
+              {ai.winnerSavingsVsAvg > 0 && (
+                <div style={{ fontSize: 12, color: "#00A041", fontWeight: 700, marginTop: 4 }}>
+                  ₹{ai.winnerSavingsVsAvg} below avg
+                </div>
+              )}
+              <div style={{ fontSize: 10, color: "#aaa", marginTop: 2 }}>per prescription</div>
+            </div>
+          </div>
+
+          {/* AI Checkmarks */}
+          <div style={{
+            display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 16,
+          }}>
+            {ai.reasons.slice(0, 4).map((r, i) => (
+              <div key={i} style={{
+                display: "flex", alignItems: "center", gap: 6,
+                padding: "7px 10px", background: "#F0FFF4",
+                border: "2px solid #00C853",
+                fontSize: 11, fontWeight: 700, color: "#00A041",
+              }}>
+                <CheckCircle size={11} color="#00C853" />
+                {r}
+              </div>
+            ))}
+          </div>
+
+          {/* CTAs */}
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button
+              onClick={() => { setOrderPlaced(true); onOrder(); }}
+              style={{
+                flex: 2, minWidth: 200, padding: "14px 20px",
+                background: orderPlaced ? "#00C853" : "#111",
+                color: "#fff", border: "2.5px solid #111",
+                boxShadow: orderPlaced ? "4px 4px 0 #00C853" : "4px 4px 0 #111",
+                fontSize: 14, fontWeight: 800, cursor: "pointer",
+                fontFamily: "inherit", display: "flex", alignItems: "center",
+                justifyContent: "center", gap: 8,
+                transition: "all 0.15s",
+              }}
+              onMouseOver={e => { if (!orderPlaced) { const el = e.currentTarget; el.style.transform = "translate(-2px,-2px)"; el.style.boxShadow = "6px 6px 0 #111"; } }}
+              onMouseOut={e => { const el = e.currentTarget; el.style.transform = ""; el.style.boxShadow = orderPlaced ? "4px 4px 0 #00C853" : "4px 4px 0 #111"; }}
+            >
+              {orderPlaced
+                ? <><CheckCircle size={16} /> Prescription Sent!</>
+                : <><ShoppingCart size={16} /> Order Entire Prescription</>
+              }
+            </button>
+            <button
+              onClick={() => setShowBreakdown(v => !v)}
+              style={{
+                flex: 1, minWidth: 130, padding: "14px 16px",
+                background: "#FACC15", color: "#111",
+                border: "2.5px solid #111", boxShadow: "4px 4px 0 #111",
+                fontSize: 13, fontWeight: 700, cursor: "pointer",
+                fontFamily: "inherit", display: "flex", alignItems: "center",
+                justifyContent: "center", gap: 6,
+              }}
+            >
+              <TrendingUp size={14} /> Price Breakdown
+            </button>
+            <button
+              onClick={onCompare}
+              style={{
+                flex: 1, minWidth: 130, padding: "14px 16px",
+                background: "#fff", color: "#111",
+                border: "2.5px solid #111", boxShadow: "4px 4px 0 #111",
+                fontSize: 13, fontWeight: 700, cursor: "pointer",
+                fontFamily: "inherit", display: "flex", alignItems: "center",
+                justifyContent: "center", gap: 6,
+              }}
+            >
+              <Target size={14} /> Compare All
+            </button>
+          </div>
+        </div>
+
+        {/* Price Breakdown */}
+        {showBreakdown && (
+          <div style={{
+            borderTop: "2.5px solid #111", padding: "20px 24px",
+            background: "#FAFAFA",
+            animation: "slideUp 0.25s ease",
+          }}>
+            <div style={{ fontSize: 12, fontWeight: 900, color: "#111", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 14 }}>
+              Prescription Price Breakdown
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12, marginBottom: 14 }}>
+              <div style={{ padding: "14px 16px", border: "2.5px solid #E5E7EB", background: "#fff", textAlign: "center" }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", marginBottom: 6 }}>Brand Total</div>
+                <div style={{ fontSize: 22, fontWeight: 900, color: "#111", letterSpacing: "-0.03em" }}>₹{ai.brandTotal}</div>
+              </div>
+              <div style={{ padding: "14px 16px", border: "2.5px solid #00C853", background: "#F0FFF4", textAlign: "center" }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", marginBottom: 6 }}>Generic Total</div>
+                <div style={{ fontSize: 22, fontWeight: 900, color: "#00C853", letterSpacing: "-0.03em" }}>₹{ai.genericTotal}</div>
+              </div>
+              <div style={{ padding: "14px 16px", border: "2.5px solid #FACC15", background: "#FFFBEB", textAlign: "center" }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", marginBottom: 6 }}>You Save</div>
+                <div style={{ fontSize: 22, fontWeight: 900, color: "#F59E0B", letterSpacing: "-0.03em" }}>₹{ai.genericSavings}</div>
+              </div>
+            </div>
+            {medicines.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {medicines.map((m, i) => (
+                  <div key={i} style={{
+                    padding: "4px 10px", border: "2px solid #111",
+                    background: "#fff", fontSize: 11, fontWeight: 700, color: "#111",
+                    display: "flex", alignItems: "center", gap: 5,
+                  }}>
+                    <Pill size={10} color="#00C853" /> {m}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ── Filter bar ── */}
+      <div style={{ marginTop: 20 }}>
+        <div style={{ fontSize: 10, fontWeight: 800, color: "#888", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 8 }}>
+          Sort by
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {filters.map(f => {
+            const Ic = f.icon;
+            const active = filter === f.id;
+            return (
+              <button
+                key={f.id}
+                onClick={() => onFilterChange(f.id)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6,
+                  padding: "7px 14px",
+                  background: active ? "#111" : "#fff",
+                  color: active ? "#FACC15" : "#111",
+                  border: `2px solid ${active ? "#111" : "#ddd"}`,
+                  boxShadow: active ? "3px 3px 0 #FACC15" : "2px 2px 0 #ddd",
+                  fontSize: 11, fontWeight: 700, cursor: "pointer",
+                  fontFamily: "inherit",
+                  transition: "all 0.12s",
+                }}
+              >
+                <Ic size={11} /> {f.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ── All pharmacies ranked ── */}
+      <div style={{ marginTop: 16 }}>
+        <button
+          onClick={() => setShowAllPharmacies(v => !v)}
+          style={{
+            width: "100%", padding: "11px 16px",
+            background: "#F9FAFB", border: "2px solid #E5E7EB",
+            fontSize: 12, fontWeight: 700, color: "#555",
+            cursor: "pointer", fontFamily: "inherit",
+            display: "flex", alignItems: "center", justifyContent: "space-between",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
+            <Award size={13} /> View All {ai.ranked.length} Pharmacy Comparisons
+          </span>
+          {showAllPharmacies ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+        {showAllPharmacies && (
+          <div style={{
+            border: "2.5px solid #111", borderTop: "none",
+            background: "#fff", boxShadow: "4px 4px 0 #111",
+            animation: "slideUp 0.2s ease",
+          }}>
+            {ai.ranked.map((p, i) => (
+              <div key={p.id} style={{
+                padding: "14px 18px",
+                borderBottom: i < ai.ranked.length - 1 ? "2px solid #E5E7EB" : "none",
+                background: i === 0 ? "#FFFBEB" : "#fff",
+                display: "flex", alignItems: "center", gap: 12,
+              }}>
+                <div style={{
+                  width: 26, height: 26, flexShrink: 0, background: i === 0 ? "#FACC15" : "#F3F4F6",
+                  border: "2px solid #111", display: "flex", alignItems: "center", justifyContent: "center",
+                  fontSize: 11, fontWeight: 900, color: "#111",
+                }}>
+                  {i + 1}
+                </div>
+                <div style={{
+                  width: 32, height: 32, background: LOGO_COLORS[p.pharmacyLogo] ?? "#374151",
+                  border: "2px solid #111", display: "flex", alignItems: "center",
+                  justifyContent: "center", color: "#fff", fontSize: 12, fontWeight: 900, flexShrink: 0,
+                }}>
+                  {p.pharmacyName.charAt(0)}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 13, fontWeight: 800, color: "#111" }}>{p.pharmacyName}</div>
+                  <div style={{ fontSize: 11, color: "#888" }}>
+                    {p.distance} km · {p.estimatedMinutes ?? p.deliveryEta} mins · ★{p.pharmacyRating}
+                  </div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 18, fontWeight: 900, color: i === 0 ? "#00C853" : "#111", letterSpacing: "-0.03em" }}>₹{p.price}</div>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: "#888" }}>
+                    Score: {Math.round((p.aiScore ?? 0) * 100)}
+                  </div>
+                </div>
+                <div style={{
+                  padding: "3px 8px", background: p.availability ? "#F0FFF4" : "#FEF2F2",
+                  border: `2px solid ${p.availability ? "#00C853" : "#EF4444"}`,
+                  fontSize: 10, fontWeight: 800,
+                  color: p.availability ? "#00A041" : "#EF4444", flexShrink: 0,
+                }}>
+                  {p.availability ? "✓ In Stock" : "Out of Stock"}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* ── Order Delivery Timeline (shown after order) ── */}
+      {orderPlaced && (
+        <div style={{
+          marginTop: 20, border: "2.5px solid #00C853",
+          background: "#F0FFF4", boxShadow: "4px 4px 0 #00C853",
+          padding: "20px 24px", animation: "slideUp 0.4s ease",
+        }}>
+          <div style={{ fontSize: 13, fontWeight: 900, color: "#00A041", marginBottom: 14, display: "flex", alignItems: "center", gap: 8 }}>
+            <CheckCircle size={16} color="#00C853" /> Prescription Order Placed!
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {[
+              { label: "Prescription received",         done: true },
+              { label: "Pharmacy confirming stock",     done: true },
+              { label: "Packing medicines",             done: false, active: true },
+              { label: "Delivery partner assigned",     done: false },
+              { label: "On the way",                    done: false },
+              { label: "Delivered",                     done: false },
+            ].map((step, i) => (
+              <div key={i} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{
+                  width: 20, height: 20, flexShrink: 0,
+                  background: step.done ? "#00C853" : step.active ? "#FACC15" : "#E5E7EB",
+                  border: "2px solid #111", borderRadius: "50%",
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                }}>
+                  {step.done ? <CheckCircle size={10} color="#fff" /> : step.active ? <div style={{ width: 6, height: 6, background: "#111", borderRadius: "50%" }} /> : null}
+                </div>
+                <span style={{ fontSize: 12, fontWeight: step.done || step.active ? 700 : 500, color: step.done ? "#00A041" : step.active ? "#111" : "#aaa" }}>
+                  {step.label}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 14, padding: "10px 14px", background: "#FACC15", border: "2px solid #111", fontSize: 12, fontWeight: 700, color: "#111" }}>
+            🚀 Estimated delivery: {winnerEta} mins from {winner.pharmacyName}
+          </div>
+        </div>
+      )}
+
+      {/* ── Multi-pharmacy split (when no single pharmacy stocks everything) ── */}
+      {ai.hasSplit && ai.splitSuggestion && (
+        <div style={{
+          marginTop: 20, border: "2.5px solid #8B5CF6",
+          background: "#FAF5FF", boxShadow: "4px 4px 0 #8B5CF6",
+          padding: "20px 24px",
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+            <Split size={16} color="#8B5CF6" />
+            <span style={{ fontSize: 13, fontWeight: 900, color: "#7C3AED" }}>Best Combination Mode</span>
+            <div style={{ padding: "2px 8px", background: "#8B5CF6", border: "2px solid #111", fontSize: 10, fontWeight: 800, color: "#fff" }}>AI SPLIT</div>
+          </div>
+          <p style={{ fontSize: 12, color: "#555", margin: "0 0 14px", lineHeight: 1.5 }}>
+            No single pharmacy has all your medicines. AI suggests splitting across 2 pharmacies for best coverage and price.
+          </p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {ai.splitSuggestion.pharmacies.map((sp, i) => (
+              <div key={i} style={{
+                padding: "12px 16px", border: "2.5px solid #111", background: "#fff",
+                display: "flex", alignItems: "flex-start", gap: 12,
+              }}>
+                <div style={{
+                  width: 32, height: 32, background: LOGO_COLORS[sp.pharmacy.pharmacyLogo] ?? "#374151",
+                  border: "2px solid #111", display: "flex", alignItems: "center",
+                  justifyContent: "center", color: "#fff", fontSize: 13, fontWeight: 900, flexShrink: 0,
+                }}>
+                  {sp.pharmacy.pharmacyName.charAt(0)}
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 800, color: "#111" }}>{sp.pharmacy.pharmacyName}</div>
+                  <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                    {sp.medicines.map((m, j) => (
+                      <span key={j} style={{ padding: "2px 7px", border: "2px solid #E5E7EB", fontSize: 10, fontWeight: 700, background: "#F9FAFB" }}>{m}</span>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ fontSize: 18, fontWeight: 900, color: "#8B5CF6", letterSpacing: "-0.02em" }}>₹{sp.subtotal}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 12, padding: "10px 14px", background: "#111", border: "2px solid #111", display: "flex", justifyContent: "space-between" }}>
+            <span style={{ fontSize: 12, fontWeight: 700, color: "#fff" }}>Combined Total</span>
+            <span style={{ fontSize: 16, fontWeight: 900, color: "#FACC15" }}>₹{ai.splitSuggestion.total}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -722,6 +1558,18 @@ export default function UploadPage() {
   const [result, setResult]     = useState<AnalysisResult | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  // Editable local medicines list (user can correct OCR mistakes)
+  const [editedMedicines, setEditedMedicines] = useState<DetectedMedicine[]>([]);
+  const [showOcrText, setShowOcrText]         = useState(false);
+
+  // Sync editedMedicines when result arrives
+  useEffect(() => {
+    if (result?.detectedMedicines) setEditedMedicines(result.detectedMedicines);
+  }, [result]);
+
+  const handleMedicineUpdate = useCallback((idx: number, updated: DetectedMedicine) => {
+    setEditedMedicines(prev => prev.map((m, i) => i === idx ? updated : m));
+  }, []);
 
   // Inline pharmacy comparison state
   const [showPharmacies, setShowPharmacies]   = useState(false);
@@ -732,6 +1580,13 @@ export default function UploadPage() {
   const [userLoc, setUserLoc]                 = useState<UserLocation>({ lat: 12.9716, lng: 77.5946, city: "Bangalore" });
   const [locStatus, setLocStatus]             = useState<"idle" | "loading" | "live" | "default">("idle");
   const pharmacySectionRef = useRef<HTMLDivElement>(null);
+
+  // AI Recommendation state
+  const [aiSearching, setAiSearching]         = useState(false);
+  const [aiSearchStep, setAiSearchStep]       = useState(0);
+  const [aiResult, setAiResult]               = useState<AIResult | null>(null);
+  const [aiFilter, setAiFilter]               = useState<AIFilterType>("best");
+  const aiSectionRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -746,6 +1601,8 @@ export default function UploadPage() {
     setPharmacies([]);
     setRouteTarget(null);
     setSelectedPharmacyId(null);
+    setEditedMedicines([]);
+    setShowOcrText(false);
   };
 
   const fetchPharmacies = useCallback(async (medicineName: string, lat: number, lng: number) => {
@@ -958,14 +1815,14 @@ export default function UploadPage() {
           </h1>
 
           <p style={{ fontSize: 15, color: "#666", maxWidth: 440, margin: "0 auto 0", lineHeight: 1.6 }}>
-            Our AI validates your prescription, reads it using OCR, extracts medicines with high confidence, and finds cheaper generic alternatives.
+            EasyOCR deep learning + AI vision validates your prescription, reads every medicine name with high accuracy, and finds cheaper generic alternatives.
           </p>
 
           {/* Trust badges */}
           <div style={{ display: "flex", gap: 10, justifyContent: "center", marginTop: 24, flexWrap: "wrap" }}>
             {[
               { icon: Shield,   text: "Prescription validated" },
-              { icon: ScanLine, text: "Real OCR extraction" },
+              { icon: ScanLine, text: "EasyOCR powered" },
               { icon: Zap,      text: "No fake results" },
             ].map(({ icon: Icon, text }) => (
               <div key={text} style={{
@@ -1100,23 +1957,37 @@ export default function UploadPage() {
                   border: "2.5px solid #00C853", background: "#F0FFF4",
                   boxShadow: "4px 4px 0 #00C853", padding: "24px 28px",
                 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10, marginBottom: 14 }}>
                     <div style={{
                       width: 36, height: 36, background: "#00C853",
                       border: "2.5px solid #111", display: "flex", alignItems: "center", justifyContent: "center",
+                      flexShrink: 0,
                     }}>
                       <CheckCircle size={18} color="#fff" />
                     </div>
-                    <div>
-                      <div style={{ fontSize: 13, fontWeight: 800, color: "#00A041" }}>Prescription Verified</div>
-                      <div style={{ fontSize: 11, color: "#555" }}>{result.reason}</div>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ fontSize: 13, fontWeight: 800, color: "#00A041" }}>Prescription Verified</div>
+                        {(result.confidence ?? 0) > 0 && (
+                          <div style={{
+                            display: "inline-flex", alignItems: "center", gap: 4,
+                            padding: "2px 8px",
+                            background: (result.confidence ?? 0) >= 75 ? "#00C853" : (result.confidence ?? 0) >= 50 ? "#FACC15" : "#F59E0B",
+                            border: "1.5px solid #111",
+                            fontSize: 10, fontWeight: 800, color: "#111",
+                          }}>
+                            <Shield size={9} /> {result.confidence}% confidence
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: "#555", marginTop: 2 }}>{result.reason}</div>
                     </div>
                   </div>
 
                   <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
                     <div>
                       <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", letterSpacing: "0.08em" }}>Medicines found</div>
-                      <div style={{ fontSize: 28, fontWeight: 900, color: "#111" }}>{result.detectedMedicines.length}</div>
+                      <div style={{ fontSize: 28, fontWeight: 900, color: "#111" }}>{editedMedicines.length}</div>
                     </div>
                     <div>
                       <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", letterSpacing: "0.08em" }}>Potential savings</div>
@@ -1158,12 +2029,60 @@ export default function UploadPage() {
                 </div>
               )}
 
+              {/* Medicine cards section header */}
+              <div style={{
+                display: "flex", alignItems: "center", justifyContent: "space-between",
+                marginBottom: 12,
+              }}>
+                <div style={{ fontSize: 11, fontWeight: 800, color: "#555", textTransform: "uppercase", letterSpacing: "0.08em" }}>
+                  {editedMedicines.length} Medicine{editedMedicines.length !== 1 ? "s" : ""} Detected
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 10, fontWeight: 600, color: "#888" }}>
+                  <Edit2 size={9} /> Click &quot;Edit&quot; on any card to correct OCR errors
+                </div>
+              </div>
+
               {/* Medicine cards */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 16, marginBottom: 32 }}>
-                {result.detectedMedicines.map((med, i) => (
-                  <MedicineCard key={i} med={med} index={i} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 16, marginBottom: 24 }}>
+                {editedMedicines.map((med, i) => (
+                  <MedicineCard key={i} med={med} index={i} onUpdate={handleMedicineUpdate} />
                 ))}
               </div>
+
+              {/* OCR Raw Text — collapsible debug view */}
+              {result.ocrText && (
+                <div style={{ marginBottom: 20 }}>
+                  <button
+                    onClick={() => setShowOcrText(v => !v)}
+                    style={{
+                      display: "flex", alignItems: "center", gap: 7, width: "100%",
+                      padding: "10px 16px", background: "#F9FAFB",
+                      border: "2px solid #E5E7EB", cursor: "pointer",
+                      fontSize: 11, fontWeight: 700, color: "#555",
+                      fontFamily: "inherit", justifyContent: "space-between",
+                    }}
+                    onMouseOver={e => (e.currentTarget as HTMLElement).style.background = "#F3F4F6"}
+                    onMouseOut={e => (e.currentTarget as HTMLElement).style.background = "#F9FAFB"}
+                  >
+                    <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <FileSearch size={12} /> Raw OCR Text ({result.ocrText.length} chars)
+                    </span>
+                    {showOcrText ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
+                  {showOcrText && (
+                    <div style={{
+                      padding: "14px 16px",
+                      background: "#111", color: "#A3E635",
+                      border: "2px solid #E5E7EB", borderTop: "none",
+                      fontFamily: "'Courier New', monospace", fontSize: 11,
+                      lineHeight: 1.7, whiteSpace: "pre-wrap", wordBreak: "break-word",
+                      maxHeight: 220, overflowY: "auto",
+                    }}>
+                      {result.ocrText}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Warning banner for low quality images */}
               {result?.warning && (

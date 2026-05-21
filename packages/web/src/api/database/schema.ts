@@ -100,3 +100,106 @@ export const partnerInventory = sqliteTable("partner_inventory", {
   createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
 });
+
+// ─── Admin: Consumer Users ────────────────────────────────────────────────────
+
+export const consumers = sqliteTable("consumers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fullName: text("full_name").notNull(),
+  email: text("email").notNull().unique(),
+  passwordHash: text("password_hash"),
+  phone: text("phone"),
+  authUserId: text("auth_user_id"), // link to Better Auth user.id
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  lastLogin: integer("last_login", { mode: "timestamp" }),
+});
+
+// ─── Admin: Pharmacy Owners ───────────────────────────────────────────────────
+
+export const pharmacyOwners = sqliteTable("pharmacy_owners", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  ownerName: text("owner_name").notNull(),
+  email: text("email").notNull().unique(),
+  phone: text("phone"),
+  pharmacyId: integer("pharmacy_id"), // FK → partner_pharmacies.id
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+// ─── Search History ──────────────────────────────────────────────────────────
+
+export const searches = sqliteTable("searches", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: text("user_id"), // null for anonymous searches
+  query: text("query").notNull(),
+  type: text("type").default("compare"), // compare | generic | prescription
+  resultsCount: integer("results_count").default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+// ─── Admin Accounts ───────────────────────────────────────────────────────────
+
+export const adminAccounts = sqliteTable("admin_accounts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  email: text("email").notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+// ─── Admin Sessions (server-side, not persisted in browser localStorage) ─────
+
+export const adminSessions = sqliteTable("admin_sessions", {
+  id: text("id").primaryKey(),
+  adminId: integer("admin_id").notNull(),
+  adminEmail: text("admin_email").notNull(),
+  adminName: text("admin_name").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+});
+
+// ─── Orders ───────────────────────────────────────────────────────────────────
+
+export const orders = sqliteTable("orders", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  consumerId: text("consumer_id").notNull(),
+  pharmacyId: integer("pharmacy_id").notNull(),
+  status: text("status").notNull().default("placed"),
+  subtotal: real("subtotal").notNull(),
+  deliveryFee: real("delivery_fee").notNull().default(20),
+  total: real("total").notNull(),
+  deliveryAddress: text("delivery_address").notNull(),
+  deliveryBoyName: text("delivery_boy_name"),
+  deliveryBoyPhone: text("delivery_boy_phone"),
+  notes: text("notes"),
+  createdAt: text("created_at").$defaultFn(() => new Date().toISOString()),
+  updatedAt: text("updated_at").$defaultFn(() => new Date().toISOString()),
+});
+
+// ─── Order Items ──────────────────────────────────────────────────────────────
+
+export const orderItems = sqliteTable("order_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  orderId: integer("order_id").notNull(),
+  inventoryId: integer("inventory_id").notNull(),
+  medicineName: text("medicine_name").notNull(),
+  quantity: integer("quantity").notNull(),
+  unitPrice: real("unit_price").notNull(),
+  totalPrice: real("total_price").notNull(),
+});
+
+// ─── Delivery Tracking ────────────────────────────────────────────────────────
+
+export const deliveryTracking = sqliteTable("delivery_tracking", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  orderId: integer("order_id").notNull().unique(),
+  status: text("status").notNull().default("placed"),
+  placedAt: text("placed_at").$defaultFn(() => new Date().toISOString()),
+  acceptedAt: text("accepted_at"),
+  preparingAt: text("preparing_at"),
+  assignedAt: text("assigned_at"),
+  onTheWayAt: text("on_the_way_at"),
+  deliveredAt: text("delivered_at"),
+  cancelledAt: text("cancelled_at"),
+  rejectedAt: text("rejected_at"),
+  rejectionReason: text("rejection_reason"),
+});

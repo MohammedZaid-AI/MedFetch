@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useLocation, Link } from "wouter";
 import { PartnerLayout } from "../../components/partner-layout";
-import { partnerFetch, getPartnerData, isPartnerAuthed } from "../../lib/partner-auth";
+import { partnerFetch, getPartnerData } from "../../lib/partner-auth";
 import { Package, TrendingUp, AlertTriangle, CheckCircle, Search, ArrowRight, Loader, XCircle, Zap, RefreshCw } from "lucide-react";
 
 function StatCard({ label, value, sub, color, icon: Icon }: any) {
@@ -35,7 +35,7 @@ export default function PartnerDashboardPage() {
   const partner = getPartnerData();
 
   useEffect(() => {
-    if (!isPartnerAuthed()) { navigate("/partner/login"); return; }
+    // Auth guard handled by PartnerProtectedRoute in app.tsx
     Promise.all([
       partnerFetch("/api/partner/stats").then(r => r.json()),
       partnerFetch("/api/partner/inventory").then(r => r.json()),

@@ -313,17 +313,47 @@ export default function GenericsPage() {
                   fontSize: 14, fontWeight: 800, cursor: "pointer",
                   transition: "transform 0.12s, box-shadow 0.12s",
                 }}
-                onMouseOver={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-3px,-3px)"; }}
-                onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; }}>
+                onMouseOver={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-3px,-3px)"; el.style.boxShadow = "7px 7px 0 rgba(255,255,255,0.5)"; }}
+                onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; el.style.boxShadow = "4px 4px 0 rgba(255,255,255,0.3)"; }}
+                onMouseDown={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(1px,1px)"; el.style.boxShadow = "2px 2px 0 rgba(255,255,255,0.3)"; }}
+                onMouseUp={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-3px,-3px)"; el.style.boxShadow = "7px 7px 0 rgba(255,255,255,0.5)"; }}>
                   <ArrowRight size={15} /> Find Pharmacies
                 </div>
               </Link>
               <Link href="/compare">
                 <div style={{
                   display: "flex", alignItems: "center", gap: 8,
-                  padding: "14px 24px", background: "transparent", color: "rgba(255,255,255,0.8)",
-                  border: "2.5px solid rgba(255,255,255,0.3)",
-                  fontSize: 14, fontWeight: 700, cursor: "pointer",
+                  padding: "14px 24px", background: "#111", color: "#fff",
+                  border: "2.5px solid #fff",
+                  boxShadow: "4px 4px 0 rgba(255,255,255,0.3)",
+                  fontSize: 14, fontWeight: 800, cursor: "pointer",
+                  transition: "transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease, color 0.2s ease",
+                }}
+                onMouseOver={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.transform = "translate(-3px,-3px)";
+                  el.style.background = "#FACC15";
+                  el.style.color = "#111";
+                  el.style.boxShadow = "7px 7px 0 rgba(255,255,255,0.5)";
+                  el.style.borderColor = "#FACC15";
+                }}
+                onMouseOut={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.transform = "";
+                  el.style.background = "#111";
+                  el.style.color = "#fff";
+                  el.style.boxShadow = "4px 4px 0 rgba(255,255,255,0.3)";
+                  el.style.borderColor = "#fff";
+                }}
+                onMouseDown={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.transform = "translate(1px,1px)";
+                  el.style.boxShadow = "2px 2px 0 rgba(255,255,255,0.3)";
+                }}
+                onMouseUp={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.transform = "translate(-3px,-3px)";
+                  el.style.boxShadow = "7px 7px 0 rgba(255,255,255,0.5)";
                 }}>
                   Compare prices
                 </div>

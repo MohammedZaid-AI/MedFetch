@@ -2,13 +2,14 @@ import { useLocation, Link } from "wouter";
 import { useState, useEffect } from "react";
 import {
   LayoutDashboard, Package, Settings, BarChart3,
-  LogOut, ChevronRight, Menu, X, Bell, AlertTriangle,
+  LogOut, ChevronRight, Menu, X, Bell, AlertTriangle, ShoppingBag,
 } from "lucide-react";
 import { getPartnerData, clearPartner } from "../lib/partner-auth";
 
 const NAV = [
   { href: "/partner/dashboard",  label: "Overview",   icon: LayoutDashboard },
   { href: "/partner/inventory",  label: "Inventory",  icon: Package },
+  { href: "/partner/orders",     label: "Orders",     icon: ShoppingBag },
   { href: "/partner/analytics",  label: "Analytics",  icon: BarChart3 },
   { href: "/partner/settings",   label: "Settings",   icon: Settings },
 ];

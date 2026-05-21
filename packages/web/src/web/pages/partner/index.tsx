@@ -1,14 +1,9 @@
-import { useEffect } from "react";
-import { useLocation, Link } from "wouter";
-import { isPartnerAuthed } from "../../lib/partner-auth";
+import { Link } from "wouter";
 import { ArrowRight, Package, BarChart3, MapPin, Shield, Zap, Users } from "lucide-react";
 
 export default function PartnerLandingPage() {
-  const [, navigate] = useLocation();
-
-  useEffect(() => {
-    if (isPartnerAuthed()) navigate("/partner/dashboard");
-  }, []);
+  // NO auto-redirect. Always show landing page.
+  // Users must explicitly click Login or Register.
 
   return (
     <div style={{
