@@ -76,7 +76,7 @@ export default function PartnerAnalyticsPage() {
       {data && (
         <>
           {/* ── Stat Cards ────────────────────────────────────────────── */}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16, marginBottom: 24 }}>
+          <div className="analytics-grid" style={{ marginBottom: 24 }}>
             <StatCard
               icon={<Package size={18} />}
               label="Total Inventory"
@@ -101,7 +101,7 @@ export default function PartnerAnalyticsPage() {
           </div>
 
           {/* ── Charts Row ────────────────────────────────────────────── */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 280px", gap: 20, marginBottom: 20 }}>
+          <div className="dashboard-grid" style={{ marginBottom: 20 }}>
             {/* Bar Chart */}
             <div style={{
               background: "#fff",
@@ -171,7 +171,7 @@ export default function PartnerAnalyticsPage() {
               <Zap size={14} color="#FACC15" />
               <span style={{ fontSize: 14, fontWeight: 900, color: "#111" }}>Top Searched Medicines Near You</span>
             </div>
-            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+            <div className="resp-table-wrap"><table style={{ width: "100%", borderCollapse: "collapse", minWidth: 500 }}>
               <thead>
                 <tr style={{ borderBottom: "2px solid #111", background: "#fafafa" }}>
                   {["#", "Medicine", "Salt / Generic", "Searches", "In Your Stock"].map((h) => (
@@ -221,7 +221,7 @@ export default function PartnerAnalyticsPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>{/* end resp-table-wrap */}
           </div>
         </>
       )}

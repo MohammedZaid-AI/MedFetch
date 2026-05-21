@@ -55,8 +55,8 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
         <div style={{
           background: "#fff",
           border: "2.5px solid #111",
-          boxShadow: "10px 10px 0 #111",
-          padding: "48px 44px",
+          boxShadow: "6px 6px 0 #111",
+          padding: "clamp(24px,5vw,48px) clamp(20px,5vw,44px)",
         }}>
 
           {/* Lock badge */}

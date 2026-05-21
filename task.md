@@ -1,40 +1,12 @@
-# MedFetch Admin DB System
+# Mobile-First Rebuild Task
 
-## PLAN
-
-### 1. Schema additions
-- Add `consumers` table (separate from Better Auth `user`)
-- Add `pharmacy_owners` table (separate from `partner_pharmacies`)
-- These will mirror/sync from auth + partner auth flows
-- `partner_pharmacies` already = pharmacies table (use as-is)
-- `partner_inventory` already = inventory table (use as-is)
-
-### 2. API endpoints
-- GET /api/admin/stats — live DB counts
-- GET /api/admin/consumers — paginated, searchable
-- GET /api/admin/owners — paginated, searchable  
-- GET /api/admin/pharmacies — paginated, searchable
-- GET /api/admin/inventory — paginated, searchable
-
-### 3. Auto-sync on signup
-- Consumer signup (sign-up.tsx) → inserts to consumers table
-- Partner register → already inserts to partner_pharmacies
-- Track last_login on consumer sign-in
-
-### 4. Admin pages (4 pages)
-- /admin/consumers
-- /admin/owners  
-- /admin/pharmacies
-- /admin/inventory
-- Shared DataTable component with search, pagination, sort, row count
-- Live DB Count widget on each page
-
-### 5. Routes
-- Add /admin/* routes to app.tsx (no auth guard for now — internal tool)
-
-## STATUS
-- [ ] Schema additions
-- [ ] API endpoints
-- [ ] Frontend admin pages
-- [ ] App routes
-- [ ] Consumer signup sync
+## Progress
+- [x] Read all files
+- [x] 1. styles.css - pharmacy-card-actions grid, map-pane-border class, map-sidebar-full min-height
+- [x] 2. compare.tsx - PharmacyCard actions (grid layout), sticky header (flex-col), search bar (full width), map pane (CSS class)
+- [x] 3. index.tsx - search bar (flex shrink), footer (footer-grid class)
+- [x] 4. upload.tsx - map borderRight (CSS class)
+- [x] 5. inventory.tsx - MedicineForm grid (form-grid-2 class)
+- [x] 6. protected-route.tsx - auth gate card padding/shadow responsive
+- [x] 7. Tested at 320px, 360px, 390px - all clean, no overflows
+- [x] TypeScript compiles clean

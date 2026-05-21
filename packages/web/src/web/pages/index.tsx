@@ -7,7 +7,7 @@ const trending = ["Dolo 650", "Crocin", "Pan 40", "Azithromycin", "Augmentin", "
 function StatCard({ number, label }: { number: string; label: string }) {
   return (
     <div style={{
-      padding: '40px 32px', textAlign: 'center',
+      padding: 'clamp(24px,4vw,40px) clamp(16px,4vw,32px)', textAlign: 'center',
       border: '2.5px solid #111',
       background: '#fff',
     }}>
@@ -20,7 +20,7 @@ function StatCard({ number, label }: { number: string; label: string }) {
 function FeatureCard({ icon, title, desc, accent }: { icon: React.ReactNode; title: string; desc: string; accent: string }) {
   return (
     <div style={{
-      padding: '28px 28px',
+      padding: 'clamp(16px,3vw,28px)',
       border: '2.5px solid #111',
       boxShadow: '4px 4px 0 #111',
       background: '#fff',
@@ -46,11 +46,11 @@ export default function LandingPage() {
   const [searchValue, setSearchValue] = useState("");
 
   return (
-    <div style={{ background: '#F4F4F2' }}>
+    <div className="" style={{ background: '#F4F4F2' }}>
 
       {/* ── HERO ── */}
       <section style={{
-        paddingTop: 120, paddingBottom: 80,
+        paddingTop: 'var(--hero-pt, 100px)', paddingBottom: 60,
         background: '#F4F4F2',
         backgroundImage: 'linear-gradient(rgba(0,0,0,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(0,0,0,0.06) 1px, transparent 1px)',
         backgroundSize: '40px 40px',
@@ -87,13 +87,13 @@ export default function LandingPage() {
 
           {/* Search bar */}
           <div style={{
-            display: 'flex', alignItems: 'center',
+            display: 'flex', alignItems: 'stretch',
             background: '#fff', border: '2.5px solid #111',
             boxShadow: '5px 5px 0 #111',
             maxWidth: 580, margin: '0 auto',
             overflow: 'hidden',
           }}>
-            <div style={{ padding: '0 16px', display: 'flex', alignItems: 'center' }}>
+            <div style={{ padding: '0 12px', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
               <Search size={18} color="#111" />
             </div>
             <input
@@ -108,16 +108,17 @@ export default function LandingPage() {
             />
             <Link href={`/compare${searchValue ? `?q=${encodeURIComponent(searchValue)}` : ''}`}>
               <div style={{
-                padding: '16px 28px', background: '#111', color: '#fff',
+                padding: '16px 20px', background: '#111', color: '#fff',
                 fontSize: 14, fontWeight: 700, cursor: 'pointer',
                 borderLeft: '2.5px solid #111',
-                display: 'flex', alignItems: 'center', gap: 6,
+                display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 4,
                 transition: 'background 0.12s',
+                whiteSpace: 'nowrap', flexShrink: 0,
               }}
               onMouseOver={e => (e.currentTarget as HTMLElement).style.background = '#333'}
               onMouseOut={e => (e.currentTarget as HTMLElement).style.background = '#111'}
               >
-                Search
+                <Search size={14} /> <span className="hidden sm:inline">Search</span>
               </div>
             </Link>
           </div>
@@ -163,7 +164,7 @@ export default function LandingPage() {
 
       {/* ── STATS ── */}
       <section style={{ padding: '80px 0', background: '#F4F4F2' }}>
-        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 32px' }}>
+        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)' }}>
           <div style={{ textAlign: 'center', marginBottom: 56 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#999', marginBottom: 12 }}>By the numbers</div>
             <h2 style={{ fontSize: 'clamp(32px, 4vw, 52px)', fontWeight: 900, color: '#111', letterSpacing: '-0.04em', lineHeight: 1.1 }}>
@@ -171,14 +172,14 @@ export default function LandingPage() {
             </h2>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 0, border: '2.5px solid #111', boxShadow: '6px 6px 0 #111' }}>
+          <div className="stats-grid" style={{ border: '2.5px solid #111', boxShadow: '6px 6px 0 #111' }}>
             {[
               { number: "₹12L+", label: "Money Saved" },
               { number: "500+", label: "Pharmacies Listed" },
               { number: "70%", label: "Avg Savings" },
               { number: "10K+", label: "Medicine Searches" },
-            ].map((stat, i) => (
-              <div key={stat.label} style={{ borderRight: i < 3 ? '2.5px solid #111' : 'none' }}>
+            ].map((stat) => (
+              <div key={stat.label}>
                 <StatCard number={stat.number} label={stat.label} />
               </div>
             ))}
@@ -188,7 +189,7 @@ export default function LandingPage() {
 
       {/* ── FEATURES ── */}
       <section style={{ padding: '80px 0', background: '#fff', borderTop: '2.5px solid #111', borderBottom: '2.5px solid #111' }}>
-        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 32px' }}>
+        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)' }}>
           <div style={{ textAlign: 'center', marginBottom: 56 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#999', marginBottom: 12 }}>What we offer</div>
             <h2 style={{ fontSize: 'clamp(32px, 4vw, 52px)', fontWeight: 900, color: '#111', letterSpacing: '-0.04em', lineHeight: 1.1 }}>
@@ -196,7 +197,7 @@ export default function LandingPage() {
             </h2>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 20 }}>
+          <div className="features-grid">
             <FeatureCard accent="#FACC15" icon={<Upload size={20} color="#111" />} title="Prescription Upload" desc="Upload your doctor's prescription and let MedFetch automatically identify all medicines and find cheapest options nearby." />
             <FeatureCard accent="#86EFAC" icon={<MapPin size={20} color="#111" />} title="Nearby Pharmacies" desc="Compare real-time prices across pharmacies within 5km of your location. Know exactly where to go before you step out." />
             <FeatureCard accent="#93C5FD" icon={<Pill size={20} color="#111" />} title="Generic Alternatives" desc="Every branded medicine has a generic equivalent — same active ingredient at a fraction of the cost." />
@@ -207,7 +208,7 @@ export default function LandingPage() {
 
       {/* ── GENERIC COMPARISON ── */}
       <section style={{ padding: '80px 0', background: '#F4F4F2', borderBottom: '2.5px solid #111' }}>
-        <div style={{ maxWidth: 760, margin: '0 auto', padding: '0 32px' }}>
+        <div style={{ maxWidth: 760, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)' }}>
           <div style={{ textAlign: 'center', marginBottom: 56 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#999', marginBottom: 12 }}>Generic alternatives</div>
             <h2 style={{ fontSize: 'clamp(32px, 4vw, 52px)', fontWeight: 900, color: '#111', letterSpacing: '-0.04em', lineHeight: 1.1 }}>
@@ -222,7 +223,7 @@ export default function LandingPage() {
               { brand: "Augmentin 625mg", brandPrice: "₹280", generic: "Amoxicillin+Clavulanate", genericPrice: "₹89", saving: "68%" },
               { brand: "Dolo 650mg", brandPrice: "₹95", generic: "Paracetamol 650mg", genericPrice: "₹22", saving: "77%" },
             ].map((item, i) => (
-              <div key={i} style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 16 }}>
+              <div key={i} className="generic-vs-grid" style={{ alignItems: 'center' }}>
                 {/* Branded */}
                 <div style={{
                   padding: '24px', border: '2.5px solid #111',
@@ -285,21 +286,20 @@ export default function LandingPage() {
 
       {/* ── HOW IT WORKS ── */}
       <section style={{ padding: '80px 0', background: '#fff', borderBottom: '2.5px solid #111' }}>
-        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 32px' }}>
+        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)' }}>
           <div style={{ textAlign: 'center', marginBottom: 56 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#999', marginBottom: 12 }}>How it works</div>
             <h2 style={{ fontSize: 'clamp(32px, 4vw, 52px)', fontWeight: 900, color: '#111', letterSpacing: '-0.04em' }}>Three steps to save</h2>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 0, border: '2.5px solid #111', boxShadow: '6px 6px 0 #111' }}>
+          <div className="hiw-grid" style={{ border: '2.5px solid #111', boxShadow: '6px 6px 0 #111' }}>
             {[
               { step: "01", title: "Upload your prescription", desc: "Take a photo or upload a PDF of your doctor's prescription." },
               { step: "02", title: "Compare nearby prices", desc: "We show real prices from pharmacies within 5km of you." },
               { step: "03", title: "Choose and save", desc: "Pick the best option — branded or generic — and save money." },
             ].map((item, i) => (
               <div key={i} style={{
-                padding: '40px 32px',
-                borderRight: i < 2 ? '2.5px solid #111' : 'none',
+                padding: 'clamp(24px,4vw,40px) clamp(16px,4vw,32px)',
                 background: i === 1 ? '#FACC15' : '#fff',
               }}>
                 <div style={{ fontSize: 52, fontWeight: 900, color: i === 1 ? '#111' : '#E5E5E5', letterSpacing: '-0.05em', lineHeight: 1, marginBottom: 20 }}>{item.step}</div>
@@ -313,7 +313,7 @@ export default function LandingPage() {
 
       {/* ── TESTIMONIALS ── */}
       <section style={{ padding: '80px 0', background: '#F4F4F2', borderBottom: '2.5px solid #111' }}>
-        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 32px' }}>
+        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)' }}>
           <div style={{ textAlign: 'center', marginBottom: 56 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.1em', textTransform: 'uppercase', color: '#999', marginBottom: 12 }}>Trusted by users</div>
             <h2 style={{ fontSize: 'clamp(32px, 4vw, 52px)', fontWeight: 900, color: '#111', letterSpacing: '-0.04em' }}>Real people, real savings</h2>
@@ -347,14 +347,14 @@ export default function LandingPage() {
 
       {/* ── CTA ── */}
       <section style={{ padding: '100px 0', background: '#111' }}>
-        <div style={{ maxWidth: 760, margin: '0 auto', padding: '0 32px', textAlign: 'center' }}>
+        <div style={{ maxWidth: 760, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)', textAlign: 'center' }}>
           <h2 style={{ fontSize: 'clamp(40px, 6vw, 72px)', fontWeight: 900, color: '#fff', letterSpacing: '-0.04em', lineHeight: 1.05, marginBottom: 20 }}>
             Stop overpaying<br />for medicines.
           </h2>
           <p style={{ fontSize: 18, color: 'rgba(255,255,255,0.5)', marginBottom: 48 }}>
             Healthcare pricing should be transparent.
           </p>
-          <div style={{ display: 'flex', gap: 16, justifyContent: 'center', flexWrap: 'wrap' }}>
+          <div className="cta-flex" style={{ justifyContent: 'center' }}>
             <Link href="/upload">
               <div style={{
                 display: 'inline-flex', alignItems: 'center', gap: 8,
@@ -389,7 +389,7 @@ export default function LandingPage() {
 
       {/* ── FOOTER ── */}
       <footer style={{ background: '#111', borderTop: '2.5px solid rgba(255,255,255,0.1)', padding: '40px 0' }}>
-        <div style={{ maxWidth: 1160, margin: '0 auto', padding: '0 32px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 20 }}>
+        <div className="footer-grid" style={{ maxWidth: 1160, margin: '0 auto', padding: '0 clamp(16px,4vw,32px)', gap: 20 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div style={{ width: 30, height: 30, background: '#FACC15', border: '2px solid #FACC15', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, fontWeight: 900, color: '#111' }}>M</div>
             <span style={{ fontSize: 15, fontWeight: 800, color: '#fff', letterSpacing: '-0.02em' }}>MedFetch</span>

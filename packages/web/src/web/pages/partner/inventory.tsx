@@ -149,7 +149,7 @@ const MedicineForm = memo(function MedicineForm({ initial, onSave, onCancel, sav
       )}
 
       <form onSubmit={e => { e.preventDefault(); onSave(form); }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px 20px", marginBottom: 20 }}>
+        <div className="form-grid-2" style={{ gap: "14px 20px", marginBottom: 20 }}>
           <TextField label="Medicine Name" name="medicineName" value={form.medicineName} onChange={handleChange} placeholder="e.g. Paracetamol 500mg" required highlighted={prefillKeys.includes("medicineName")} />
           <TextField label="Generic Name" name="genericName" value={form.genericName} onChange={handleChange} placeholder="e.g. Acetaminophen" highlighted={prefillKeys.includes("genericName")} />
           <TextField label="Dosage / Form" name="dosage" value={form.dosage} onChange={handleChange} placeholder="e.g. 500mg Tablet" highlighted={prefillKeys.includes("dosage")} />
@@ -540,7 +540,8 @@ export default function PartnerInventoryPage() {
           )}
         </div>
       ) : (
-        <div style={{ border: "2.5px solid #111", background: "#fff", boxShadow: "4px 4px 0 #111" }}>
+        <div className="resp-table-wrap" style={{ border: "2.5px solid #111", background: "#fff", boxShadow: "4px 4px 0 #111" }}>
+          <div style={{ minWidth: 680 }}>
           {/* Table header */}
           <div style={{
             display: "grid", gridTemplateColumns: "2fr 1.2fr 0.8fr 0.8fr 0.8fr 0.7fr 100px",
@@ -566,6 +567,7 @@ export default function PartnerInventoryPage() {
               isLast={idx === filtered.length - 1}
             />
           ))}
+          </div>{/* end minWidth wrapper */}
         </div>
       )}
     </PartnerLayout>

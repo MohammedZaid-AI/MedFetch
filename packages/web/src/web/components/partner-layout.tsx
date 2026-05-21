@@ -19,6 +19,16 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
   const [sideOpen, setSideOpen] = useState(false);
   const partner = getPartnerData();
 
+  // Close sidebar on route change (mobile)
+  useEffect(() => { setSideOpen(false); }, [loc]);
+
+  // Lock body scroll when sidebar open on mobile
+  useEffect(() => {
+    if (sideOpen) document.body.style.overflow = "hidden";
+    else document.body.style.overflow = "";
+    return () => { document.body.style.overflow = ""; };
+  }, [sideOpen]);
+
   const handleLogout = () => {
     clearPartner();
     navigate("/partner");
@@ -26,16 +36,22 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <div style={{ display: "flex", minHeight: "100vh", fontFamily: "'Space Grotesk', system-ui, sans-serif", background: "#F4F4F2" }}>
-      {/* ── Sidebar ─────────────────────────────────────────────────────── */}
-      <aside style={{
-        width: 240, background: "#111", color: "#fff", display: "flex",
-        flexDirection: "column", flexShrink: 0, position: "sticky", top: 0, height: "100vh",
-        borderRight: "3px solid #111", transition: "transform 0.2s",
-        // mobile: slide in
-        ...(sideOpen ? {} : {}),
-      }}>
-        {/* Logo */}
-        <div style={{ padding: "24px 20px", borderBottom: "2px solid #333" }}>
+
+      {/* ── Mobile backdrop ── */}
+      {sideOpen && (
+        <div
+          className="fixed inset-0 z-[9998] bg-black/30 md:hidden"
+          onClick={() => setSideOpen(false)}
+        />
+      )}
+
+      {/* ── Sidebar ── */}
+      <aside
+        className={`partner-sidebar${sideOpen ? " open" : ""}`}
+        style={{ background: "#111", color: "#fff", display: "flex", flexDirection: "column", zIndex: 9999 }}
+      >
+        {/* Logo row */}
+        <div style={{ padding: "20px 20px", borderBottom: "2px solid #333", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
           <Link href="/partner/dashboard" style={{ textDecoration: "none" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <div style={{
@@ -49,11 +65,20 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
               </div>
             </div>
           </Link>
+          {/* Close btn — mobile only */}
+          <button
+            className="mob-hamburger"
+            onClick={() => setSideOpen(false)}
+            style={{ background: "none", border: "none", color: "#888", cursor: "pointer", padding: 4, lineHeight: 0 }}
+            aria-label="Close sidebar"
+          >
+            <X size={20} />
+          </button>
         </div>
 
         {/* Pharmacy info */}
         {partner && (
-          <div style={{ padding: "16px 20px", borderBottom: "2px solid #222", background: "#1a1a1a" }}>
+          <div style={{ padding: "16px 20px", borderBottom: "2px solid #222", background: "#1a1a1a", flexShrink: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <div style={{
                 width: 36, height: 36, background: "#FACC15", border: "2px solid #333",
@@ -75,20 +100,20 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
         )}
 
         {/* Nav links */}
-        <nav style={{ flex: 1, padding: "12px 0" }}>
+        <nav style={{ flex: 1, padding: "12px 0", overflowY: "auto" }}>
           {NAV.map(({ href, label, icon: Icon }) => {
             const active = loc === href || loc.startsWith(href);
             return (
               <Link key={href} href={href}>
                 <div style={{
-                  display: "flex", alignItems: "center", gap: 12, padding: "12px 20px",
+                  display: "flex", alignItems: "center", gap: 12, padding: "13px 20px",
                   cursor: "pointer", transition: "background 0.12s",
                   background: active ? "#FACC15" : "transparent",
                   color: active ? "#111" : "#aaa",
                   borderLeft: active ? "3px solid #FACC15" : "3px solid transparent",
-                  fontWeight: active ? 800 : 500, fontSize: 13,
+                  fontWeight: active ? 800 : 500, fontSize: 13, minHeight: 48,
                 }}
-                onMouseOver={e => { if (!active) (e.currentTarget as HTMLElement).style.background = "#1a1a1a"; (e.currentTarget as HTMLElement).style.color = "#fff"; }}
+                onMouseOver={e => { if (!active) { (e.currentTarget as HTMLElement).style.background = "#1a1a1a"; (e.currentTarget as HTMLElement).style.color = "#fff"; } }}
                 onMouseOut={e => { if (!active) { (e.currentTarget as HTMLElement).style.background = "transparent"; (e.currentTarget as HTMLElement).style.color = "#aaa"; } }}
                 >
                   <Icon size={16} />
@@ -101,32 +126,39 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
         </nav>
 
         {/* Footer */}
-        <div style={{ padding: "16px 20px", borderTop: "2px solid #222" }}>
+        <div style={{ padding: "16px 20px", borderTop: "2px solid #222", flexShrink: 0 }}>
           <div
             onClick={handleLogout}
-            style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", color: "#888", fontSize: 13, fontWeight: 600, transition: "color 0.1s" }}
+            style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", color: "#888", fontSize: 13, fontWeight: 600, transition: "color 0.1s", minHeight: 44 }}
             onMouseOver={e => (e.currentTarget as HTMLElement).style.color = "#EF4444"}
             onMouseOut={e => (e.currentTarget as HTMLElement).style.color = "#888"}
           >
             <LogOut size={14} />
             Sign out
           </div>
-          <div style={{ marginTop: 12, fontSize: 10, color: "#444" }}>
-            MedFetch Partner Portal v1.0
-          </div>
+          <div style={{ marginTop: 10, fontSize: 10, color: "#444" }}>MedFetch Partner v1.0</div>
         </div>
       </aside>
 
-      {/* ── Main content ─────────────────────────────────────────────────── */}
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+      {/* ── Main content ── */}
+      <div className="partner-main" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
         {/* Top bar */}
         <header style={{
           height: 56, borderBottom: "2.5px solid #111", background: "#fff",
           display: "flex", alignItems: "center", justifyContent: "space-between",
-          padding: "0 28px", position: "sticky", top: 0, zIndex: 100, flexShrink: 0,
+          padding: "0 20px", position: "sticky", top: 0, zIndex: 40, flexShrink: 0,
         }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <div style={{ fontSize: 11, color: "#888" }}>Partner Portal</div>
+            {/* Hamburger — mobile only */}
+            <button
+              className="mob-hamburger"
+              onClick={() => setSideOpen(true)}
+              style={{ background: "none", border: "2px solid #111", color: "#111", cursor: "pointer", padding: "6px 8px", marginRight: 8, display: "flex", alignItems: "center" }}
+              aria-label="Open menu"
+            >
+              <Menu size={16} />
+            </button>
+            <div style={{ fontSize: 11, color: "#888" }}>Partner</div>
             <ChevronRight size={12} color="#ccc" />
             <div style={{ fontSize: 12, fontWeight: 700, color: "#111" }}>
               {NAV.find(n => loc.startsWith(n.href))?.label ?? "Dashboard"}
@@ -140,7 +172,7 @@ export function PartnerLayout({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main style={{ flex: 1, padding: "28px", overflowY: "auto" }}>
+        <main style={{ flex: 1, padding: "20px", overflowY: "auto" }}>
           {children}
         </main>
       </div>

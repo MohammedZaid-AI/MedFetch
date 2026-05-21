@@ -318,6 +318,7 @@ function InlineLeafletMap({ pharmacies, selectedId, routeTarget, userLoc, onSele
         .leaflet-control-zoom a { border:2px solid #111!important; border-radius:0!important; font-weight:900!important; }
         .leaflet-div-icon { background:transparent!important; border:none!important; overflow:visible!important; }
         .phm-tag { animation: markerpop 0.35s cubic-bezier(0.34,1.56,0.64,1) forwards; }
+        @keyframes routepulse { 0%,100%{box-shadow:0 0 0 3px rgba(37,99,235,0.35)} 50%{box-shadow:0 0 0 6px rgba(37,99,235,0.1)} }
       `;
       document.head.appendChild(s);
     }
@@ -412,36 +413,80 @@ function InlineLeafletMap({ pharmacies, selectedId, routeTarget, userLoc, onSele
     });
   }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Draw animated route when routeTarget changes ──────────────────────────
+  // ── Draw road route via OSRM when routeTarget changes ─────────────────────
   useEffect(() => {
     if (!mapInst.current) return;
     routeLines.current.forEach(l => l.remove());
     routeLines.current = [];
-    if (animTimer.current) clearTimeout(animTimer.current);
+    if (animTimer.current) { clearTimeout(animTimer.current); animTimer.current = null; }
     if (!routeTarget) return;
 
-    import("leaflet").then(L => {
+    import("leaflet").then(async (L) => {
       if (!mapInst.current) return;
       const from: [number, number] = [userLoc.lat, userLoc.lng];
       const to: [number, number]   = [routeTarget.lat, routeTarget.lng];
-      const path = buildCurvedPath(from, to, 50);
 
-      const glow     = L.polyline(path, { color: "#2563EB", weight: 10, opacity: 0.08, lineCap: "round" }).addTo(mapInst.current);
-      const shadow   = L.polyline(path, { color: "#2563EB", weight: 5, opacity: 0.15, lineCap: "round" }).addTo(mapInst.current);
-      const dashed   = L.polyline(path, { color: "#2563EB", weight: 2.5, opacity: 0.35, dashArray: "10 8", lineCap: "round" }).addTo(mapInst.current);
-      const animated = L.polyline([], { color: "#2563EB", weight: 5, opacity: 1, lineCap: "round" }).addTo(mapInst.current);
-      routeLines.current = [glow, shadow, dashed, animated];
+      let path: [number, number][] = [];
 
-      let drawn = 0;
-      const step = () => {
-        if (drawn <= path.length) {
-          animated.setLatLngs(path.slice(0, drawn));
-          drawn += 3;
-          animTimer.current = setTimeout(step, 18);
+      try {
+        // Real road routing via OSRM public API
+        const url = `https://router.project-osrm.org/route/v1/driving/${from[1]},${from[0]};${to[1]},${to[0]}?overview=full&geometries=geojson`;
+        const res  = await fetch(url, { signal: AbortSignal.timeout(6000) });
+        const data = await res.json() as any;
+        if (data.routes?.[0]?.geometry?.coordinates) {
+          // GeoJSON is [lng, lat] — flip to [lat, lng] for Leaflet
+          path = data.routes[0].geometry.coordinates.map((c: [number, number]) => [c[1], c[0]]);
         }
-      };
+      } catch {
+        // OSRM unavailable — fall back to curved bezier
+        path = buildCurvedPath(from, to, 60);
+      }
+
+      if (!path.length) path = buildCurvedPath(from, to, 60);
+
+      // Shadow glow
+      const shadow = L.polyline(path, {
+        color: "#2563EB", weight: 12, opacity: 0.08, lineCap: "round", lineJoin: "round",
+      }).addTo(mapInst.current);
+
+      // Dashed casing
+      const casing = L.polyline(path, {
+        color: "#1d4ed8", weight: 8, opacity: 0.15, lineCap: "round", lineJoin: "round",
+      }).addTo(mapInst.current);
+
+      // Animated fill — drawn point by point
+      const animated = L.polyline([], {
+        color: "#2563EB", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round",
+      }).addTo(mapInst.current);
+
+      // Pulsing dot at route head
+      const headIcon = L.divIcon({
+        className: "",
+        html: `<div style="width:12px;height:12px;background:#2563EB;border:2.5px solid #fff;border-radius:50%;box-shadow:0 0 0 3px rgba(37,99,235,0.35);animation:routepulse 1s ease infinite"></div>`,
+        iconSize: [12, 12], iconAnchor: [6, 6],
+      });
+      const headMarker = L.marker(path[0], { icon: headIcon, zIndexOffset: 500 }).addTo(mapInst.current);
+
+      routeLines.current = [shadow, casing, animated, headMarker as any];
+
+      // Animate draw
+      const total = path.length;
+      const stepSize = Math.max(1, Math.floor(total / 80));
+      let drawn = 0;
+      function step() {
+        drawn = Math.min(drawn + stepSize, total);
+        animated.setLatLngs(path.slice(0, drawn));
+        if (drawn < total) {
+          headMarker.setLatLng(path[drawn - 1]);
+          animTimer.current = setTimeout(step, 18);
+        } else {
+          headMarker.remove();
+        }
+      }
       step();
-      mapInst.current.fitBounds(L.latLngBounds([from, to]), { padding: [90, 90], animate: true, duration: 0.8 });
+
+      const bounds = L.latLngBounds([from, to]);
+      mapInst.current.fitBounds(bounds, { padding: [80, 80], animate: true, duration: 0.8 });
     });
   }, [routeTarget]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -679,7 +724,7 @@ function MedicineCard({ med: initialMed, index, onUpdate }: {
         {editing ? (
           /* ── Edit Mode ── */
           <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 16 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="form-grid-2">
               <div>
                 <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Brand name</div>
                 <input style={inputStyle} value={draft.name}
@@ -696,7 +741,7 @@ function MedicineCard({ med: initialMed, index, onUpdate }: {
               <input style={inputStyle} value={draft.salt}
                 onChange={e => setDraft(d => ({ ...d, salt: e.target.value }))} />
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+            <div className="form-grid-3">
               <div>
                 <div style={{ fontSize: 10, fontWeight: 700, color: "#888", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Frequency</div>
                 <input style={inputStyle} value={draft.frequency ?? ""}
@@ -732,9 +777,7 @@ function MedicineCard({ med: initialMed, index, onUpdate }: {
         )}
 
         {/* Price comparison */}
-        <div style={{
-          display: "grid", gridTemplateColumns: "1fr auto 1fr",
-          alignItems: "center", gap: 12,
+        <div className="generic-vs-grid" style={{
           borderTop: "2px solid #f0f0f0", paddingTop: 14,
         }}>
           {/* Brand price */}
@@ -1150,9 +1193,7 @@ function AIRecommendationCard({
           </div>
 
           {/* AI Checkmarks */}
-          <div style={{
-            display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 16,
-          }}>
+          <div className="form-grid-2" style={{ gap: 6, marginBottom: 16 }}>
             {ai.reasons.slice(0, 4).map((r, i) => (
               <div key={i} style={{
                 display: "flex", alignItems: "center", gap: 6,
@@ -1171,7 +1212,7 @@ function AIRecommendationCard({
             <button
               onClick={() => { setOrderPlaced(true); onOrder(); }}
               style={{
-                flex: 2, minWidth: 200, padding: "14px 20px",
+                flex: "2 1 160px", minWidth: 0, padding: "14px 20px",
                 background: orderPlaced ? "#00C853" : "#111",
                 color: "#fff", border: "2.5px solid #111",
                 boxShadow: orderPlaced ? "4px 4px 0 #00C853" : "4px 4px 0 #111",
@@ -1227,7 +1268,7 @@ function AIRecommendationCard({
             <div style={{ fontSize: 12, fontWeight: 900, color: "#111", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 14 }}>
               Prescription Price Breakdown
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12, marginBottom: 14 }}>
+            <div className="form-grid-3" style={{ marginBottom: 14 }}>
               <div style={{ padding: "14px 16px", border: "2.5px solid #E5E7EB", background: "#fff", textAlign: "center" }}>
                 <div style={{ fontSize: 10, fontWeight: 700, color: "#aaa", textTransform: "uppercase", marginBottom: 6 }}>Brand Total</div>
                 <div style={{ fontSize: 22, fontWeight: 900, color: "#111", letterSpacing: "-0.03em" }}>₹{ai.brandTotal}</div>
@@ -1571,22 +1612,23 @@ export default function UploadPage() {
     setEditedMedicines(prev => prev.map((m, i) => i === idx ? updated : m));
   }, []);
 
-  // Inline pharmacy comparison state
-  const [showPharmacies, setShowPharmacies]   = useState(false);
-  const [pharmacies, setPharmacies]           = useState<Pharmacy[]>([]);
-  const [pharmacyLoading, setPharmacyLoading] = useState(false);
-  const [selectedPharmacyId, setSelectedPharmacyId] = useState<number | null>(null);
-  const [routeTarget, setRouteTarget]         = useState<Pharmacy | null>(null);
-  const [userLoc, setUserLoc]                 = useState<UserLocation>({ lat: 12.9716, lng: 77.5946, city: "Bangalore" });
-  const [locStatus, setLocStatus]             = useState<"idle" | "loading" | "live" | "default">("idle");
-  const pharmacySectionRef = useRef<HTMLDivElement>(null);
+  // ── Unified pharmacy state (all medicines together) ────────────────────────
+  const [allPharmacies,   setAllPharmacies]   = useState<Pharmacy[]>([]);
+  const [pharmLoading,    setPharmLoading]    = useState(false);
+  const [pharmFetched,    setPharmFetched]    = useState(false);
+  const [selectedPharmId, setSelectedPharmId] = useState<number | null>(null);
+  const [routeTarget,     setRouteTarget]     = useState<Pharmacy | null>(null);
+  const [showOtherPharm,  setShowOtherPharm]  = useState(false);
+  const [orderPlacing,    setOrderPlacing]    = useState(false);
+  const [orderDone,       setOrderDone]       = useState(false);
+  const pharmSectionRef = useRef<HTMLDivElement>(null);
+
+  const [userLoc, setUserLoc]   = useState<UserLocation>({ lat: 12.9716, lng: 77.5946, city: "Bangalore" });
+  const [locStatus, setLocStatus] = useState<"idle" | "loading" | "live" | "default">("idle");
+  const locResolvedRef = useRef<UserLocation | null>(null);
 
   // AI Recommendation state
-  const [aiSearching, setAiSearching]         = useState(false);
   const [aiSearchStep, setAiSearchStep]       = useState(0);
-  const [aiResult, setAiResult]               = useState<AIResult | null>(null);
-  const [aiFilter, setAiFilter]               = useState<AIFilterType>("best");
-  const aiSectionRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -1597,71 +1639,108 @@ export default function UploadPage() {
     setStepPct(0);
     setResult(null);
     setErrorMsg("");
-    setShowPharmacies(false);
-    setPharmacies([]);
+    setAllPharmacies([]);
+    setPharmLoading(false);
+    setPharmFetched(false);
+    setSelectedPharmId(null);
     setRouteTarget(null);
-    setSelectedPharmacyId(null);
+    setShowOtherPharm(false);
+    setOrderPlacing(false);
+    setOrderDone(false);
     setEditedMedicines([]);
     setShowOcrText(false);
+    locResolvedRef.current = null;
   };
 
-  const fetchPharmacies = useCallback(async (medicineName: string, lat: number, lng: number) => {
-    setPharmacyLoading(true);
+  // Resolve geolocation once, then run callback with resolved loc
+  const resolveLocThen = useCallback((cb: (loc: UserLocation) => void) => {
+    if (locResolvedRef.current) { cb(locResolvedRef.current); return; }
+    setLocStatus("loading");
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, city: "Your Location" };
+          setUserLoc(loc); setLocStatus("live"); locResolvedRef.current = loc; cb(loc);
+        },
+        () => { setLocStatus("default"); locResolvedRef.current = userLoc; cb(userLoc); },
+        { timeout: 6000 }
+      );
+    } else { setLocStatus("default"); locResolvedRef.current = userLoc; cb(userLoc); }
+  }, [userLoc]);
+
+  // Fetch ALL medicines from ONE query (use first medicine as primary search, merge results)
+  const fetchAllPharmacies = useCallback(async (medicines: DetectedMedicine[], loc: UserLocation) => {
+    if (pharmFetched) return;
+    setPharmLoading(true);
+    setAiSearchStep(0);
+    // Animate AI steps while fetching
+    const stepTimer = setInterval(() => {
+      setAiSearchStep(s => Math.min(s + 1, 5));
+    }, 600);
     try {
-      const res = await fetch(`/api/compare/dynamic?q=${encodeURIComponent(medicineName)}&lat=${lat}&lng=${lng}`);
+      // Fetch for the primary medicine (first one) — pharmacies carry all medicines
+      const primaryQ = medicines[0]?.name ?? "";
+      const res = await fetch(`/api/compare/dynamic?q=${encodeURIComponent(primaryQ)}&lat=${loc.lat}&lng=${loc.lng}`);
       if (!res.ok) throw new Error("fetch failed");
       const data = await res.json();
-      const list: Pharmacy[] = (data.pharmacies ?? []).map((p: any, i: number) => ({
-        id: p.id ?? i,
+      const raw: Pharmacy[] = (data.pharmacies ?? []).map((p: any, i: number) => ({
+        id: p.id ?? i + 1,
         pharmacyName:    p.pharmacyName  ?? p.name ?? "Pharmacy",
         pharmacyType:    p.pharmacyType  ?? "retail",
         pharmacyRating:  p.pharmacyRating ?? p.rating ?? 4.0,
         pharmacyLogo:    p.pharmacyLogo  ?? p.logo ?? "generic",
         pharmacyAddress: p.pharmacyAddress ?? p.address ?? "",
         openNow:         p.openNow ?? true,
-        lat:             lat + (p.latOffset ?? (Math.random() - 0.5) * 0.02),
-        lng:             lng + (p.lngOffset ?? (Math.random() - 0.5) * 0.02),
+        lat:             loc.lat + (p.latOffset ?? (Math.random() - 0.5) * 0.02),
+        lng:             loc.lng + (p.lngOffset ?? (Math.random() - 0.5) * 0.02),
         price:           p.price ?? 0,
         distance:        p.distance ?? 0,
         deliveryEta:     p.deliveryEta ?? "30 mins",
         availability:    p.availability ?? true,
         isBestDeal:      p.isBestDeal ?? false,
         savingsFromMax:  p.savingsFromMax ?? 0,
+        savingsPercent:  p.savingsPercent ?? 0,
+        isPartner:       p.isPartner ?? false,
+        isVerified:      p.isVerified ?? false,
+        // Simulate stock coverage for demo (real API would return per-medicine data)
+        stockCoverage:   p.stockCoverage ?? (0.6 + Math.random() * 0.4),
+        matchedMedicines: medicines.slice(0, Math.ceil(medicines.length * (p.stockCoverage ?? 0.8))).map(m => m.name),
       }));
-      setPharmacies(list);
+
+      // Compute max price for savings
+      const maxPrice = Math.max(...raw.map(p => p.price));
+      const withSavings = raw.map(p => ({
+        ...p,
+        savingsFromMax: Math.max(0, maxPrice - p.price),
+        isBestDeal: false,
+      }));
+      if (withSavings.length > 0) withSavings[0].isBestDeal = true;
+
+      setAllPharmacies(withSavings);
+      setPharmFetched(true);
     } catch {
-      setPharmacies([]);
+      setAllPharmacies([]);
+      setPharmFetched(true);
     } finally {
-      setPharmacyLoading(false);
+      clearInterval(stepTimer);
+      setAiSearchStep(6);
+      setPharmLoading(false);
     }
+  }, [pharmFetched]);
+
+  // "Find Best Pharmacy" CTA
+  const handleFindBest = useCallback(() => {
+    setTimeout(() => pharmSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
+    resolveLocThen(loc => fetchAllPharmacies(editedMedicines, loc));
+  }, [editedMedicines, resolveLocThen, fetchAllPharmacies]);
+
+  // Place order (demo)
+  const handlePlaceOrder = useCallback(async (winner: Pharmacy) => {
+    setOrderPlacing(true);
+    await new Promise(r => setTimeout(r, 1800));
+    setOrderPlacing(false);
+    setOrderDone(true);
   }, []);
-
-  const handleShowPharmacies = useCallback(() => {
-    setShowPharmacies(true);
-    setLocStatus("loading");
-    setTimeout(() => pharmacySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
-
-    const medicineName = result?.detectedMedicines[0]?.name ?? "Paracetamol";
-
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, city: "Your Location" };
-          setUserLoc(loc);
-          setLocStatus("live");
-          fetchPharmacies(medicineName, loc.lat, loc.lng);
-        },
-        () => {
-          setLocStatus("default");
-          fetchPharmacies(medicineName, userLoc.lat, userLoc.lng);
-        },
-        { timeout: 6000 }
-      );
-    } else {
-      setLocStatus("default");
-      fetchPharmacies(medicineName, userLoc.lat, userLoc.lng);
-    }
-  }, [result, userLoc, fetchPharmacies]);
 
   const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -1785,7 +1864,7 @@ export default function UploadPage() {
   const isGuest    = !authLoading && !isLoggedIn;
 
   return (
-    <div style={{ background: "#F4F4F2", minHeight: "100vh" }}>
+    <div className="" style={{ background: "#F4F4F2", minHeight: "100vh" }}>
       {/* ── Header ── */}
       <section style={{
         paddingTop: 100, paddingBottom: 56,
@@ -1943,10 +2022,7 @@ export default function UploadPage() {
           {status === "done" && result && result.detectedMedicines.length > 0 && (
             <div>
               {/* Preview + summary */}
-              <div style={{
-                display: "grid", gridTemplateColumns: preview ? "200px 1fr" : "1fr",
-                gap: 20, marginBottom: 28,
-              }}>
+              <div className={preview ? "rx-summary-grid" : ""} style={{ marginBottom: 28 }}>
                 {preview && (
                   <div style={{ border: "2.5px solid #111", overflow: "hidden", boxShadow: "3px 3px 0 #111" }}>
                     <img src={preview} alt="Prescription" style={{ width: "100%", height: 180, objectFit: "cover", display: "block" }} />
@@ -2145,31 +2221,38 @@ export default function UploadPage() {
                 </div>
               )}
 
-              {/* CTA row */}
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
-                <div style={{ flex: 1, minWidth: 200 }}>
-                  <div
-                    onClick={handleShowPharmacies}
+              {/* ── CTA row ── */}
+              <div className="cta-flex" style={{ marginBottom: 4 }}>
+                <div style={{ flex: "1 1 160px", minWidth: 0 }}>
+                  <button
+                    onClick={handleFindBest}
+                    disabled={pharmLoading}
                     style={{
-                      display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
-                      padding: "14px 0", background: showPharmacies ? "#2563EB" : "#111", color: "#fff",
-                      border: `2.5px solid ${showPharmacies ? "#2563EB" : "#111"}`, boxShadow: `4px 4px 0 ${showPharmacies ? "#2563EB" : "#111"}`,
-                      fontSize: 14, fontWeight: 700, cursor: "pointer",
-                      transition: "all 0.12s",
+                      width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+                      padding: "14px 0",
+                      background: pharmFetched ? "#2563EB" : "#111", color: "#fff",
+                      border: `2.5px solid ${pharmFetched ? "#2563EB" : "#111"}`,
+                      boxShadow: `4px 4px 0 ${pharmFetched ? "#2563EB" : "#111"}`,
+                      fontSize: 14, fontWeight: 700, cursor: pharmLoading ? "wait" : "pointer",
+                      fontFamily: "inherit", transition: "all 0.12s",
                     }}
-                    onMouseOver={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-2px,-2px)"; el.style.boxShadow = `6px 6px 0 ${showPharmacies ? "#2563EB" : "#111"}`; }}
-                    onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; el.style.boxShadow = `4px 4px 0 ${showPharmacies ? "#2563EB" : "#111"}`; }}
+                    onMouseOver={e => { if (!pharmLoading) { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-2px,-2px)"; el.style.boxShadow = "6px 6px 0 #111"; } }}
+                    onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; el.style.boxShadow = `4px 4px 0 ${pharmFetched ? "#2563EB" : "#111"}`; }}
                   >
-                    <MapPin size={15} /> {showPharmacies ? "Pharmacy Comparison ↓" : "Compare Nearby Pharmacies →"}
-                  </div>
+                    {pharmLoading
+                      ? <><Loader size={15} style={{ animation: "spin 1s linear infinite" }} /> Finding best pharmacy…</>
+                      : pharmFetched
+                      ? <><Brain size={15} /> AI Result Below ↓</>
+                      : <><Brain size={15} /> Find Best Pharmacy →</>
+                    }
+                  </button>
                 </div>
-                <Link href={`/generics?q=${encodeURIComponent(result.detectedMedicines[0]?.salt ?? result.detectedMedicines[0]?.name ?? "")}`} style={{ flex: 1, minWidth: 200 }}>
+                <Link href={`/generics?q=${encodeURIComponent(result.detectedMedicines[0]?.salt ?? result.detectedMedicines[0]?.name ?? "")}`} style={{ flex: "1 1 160px", minWidth: 0 }}>
                   <div style={{
                     display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
                     padding: "14px 0", background: "#00C853", color: "#111",
                     border: "2.5px solid #111", boxShadow: "4px 4px 0 #111",
-                    fontSize: 14, fontWeight: 700, cursor: "pointer",
-                    transition: "all 0.12s",
+                    fontSize: 14, fontWeight: 700, cursor: "pointer", transition: "all 0.12s",
                   }}
                   onMouseOver={e => { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-2px,-2px)"; el.style.boxShadow = "6px 6px 0 #111"; }}
                   onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; el.style.boxShadow = "4px 4px 0 #111"; }}>
@@ -2178,115 +2261,369 @@ export default function UploadPage() {
                 </Link>
               </div>
 
-              {/* ── Inline Pharmacy Comparison Section ── */}
-              <div
-                ref={pharmacySectionRef}
-                style={{
-                  marginTop: showPharmacies ? 28 : 0,
-                  maxHeight: showPharmacies ? "1100px" : "0px",
-                  overflow: "hidden",
-                  transition: "max-height 0.5s cubic-bezier(0.4,0,0.2,1), margin-top 0.3s ease",
-                }}
-              >
-                {showPharmacies && (
-                  <div style={{ border: "2.5px solid #111", boxShadow: "5px 5px 0 #111", background: "#fff" }}>
-                    {/* Header */}
-                    <div style={{ padding: "16px 20px", borderBottom: "2.5px solid #111", background: "#FACC15", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      <div>
-                        <div style={{ fontSize: 15, fontWeight: 900, color: "#111", letterSpacing: "-0.02em" }}>
-                          Pharmacy Prices Near You
+              {/* ── AI Pharmacy Recommendation ── */}
+              <div ref={pharmSectionRef} style={{ marginTop: 28 }}>
+                {/* Loading state */}
+                {pharmLoading && (
+                  <AISearchLoader currentStep={aiSearchStep} />
+                )}
+
+                {/* Result */}
+                {!pharmLoading && pharmFetched && (() => {
+                  const medicines = editedMedicines.map(m => m.name);
+                  const brandTotal = editedMedicines.reduce((s, m) => s + (m.brandPrice ?? 0), 0);
+                  const genericTotal = editedMedicines.reduce((s, m) => s + (m.genericPrice ?? 0), 0);
+                  const ai = buildAIResult(allPharmacies, medicines, userLoc, brandTotal, genericTotal);
+                  if (!ai) return (
+                    <div style={{ padding: "32px 24px", border: "2.5px solid #111", background: "#fff", boxShadow: "4px 4px 0 #111", textAlign: "center" }}>
+                      <MapPin size={32} color="#ccc" style={{ marginBottom: 12, display: "block", margin: "0 auto 12px" }} />
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#555" }}>No pharmacies found nearby.</div>
+                      <Link href="/compare" style={{ fontSize: 12, color: "#2563EB", fontWeight: 700 }}>Try manual search →</Link>
+                    </div>
+                  );
+
+                  const { winner, ranked } = ai;
+                  const winnerColor = LOGO_COLORS[winner.pharmacyLogo] ?? "#374151";
+                  const winnerEta = winner.estimatedMinutes ?? 30;
+                  const matchCount = winner.matchedMedicines?.length ?? medicines.length;
+                  const missingCount = medicines.length - matchCount;
+                  const otherPharm = ranked.slice(1);
+
+                  return (
+                    <div>
+                      {/* ── AI header badge ── */}
+                      <div style={{
+                        display: "flex", alignItems: "center", justifyContent: "space-between",
+                        marginBottom: 16, flexWrap: "wrap", gap: 8,
+                      }}>
+                        <div style={{
+                          display: "inline-flex", alignItems: "center", gap: 8,
+                          padding: "6px 16px", background: "#111",
+                          border: "2.5px solid #111", boxShadow: "3px 3px 0 #FACC15",
+                          fontSize: 12, fontWeight: 900, color: "#FACC15",
+                          letterSpacing: "0.08em", textTransform: "uppercase",
+                        }}>
+                          <Brain size={13} color="#FACC15" style={{ animation: "aiPulse 2s ease-in-out infinite" }} />
+                          🤖 AI Pharmacy Recommendation
                         </div>
-                        <div style={{ fontSize: 12, color: "#333", marginTop: 2, display: "flex", alignItems: "center", gap: 5 }}>
-                          {locStatus === "loading" && <><Loader size={10} style={{ animation: "spin 1s linear infinite" }} /> Detecting location…</>}
-                          {locStatus === "live" && <><div style={{ width: 8, height: 8, background: "#22C55E", borderRadius: "50%", animation: "livepulse 2s ease infinite" }} /> Live · {userLoc.city}</>}
-                          {locStatus === "default" && <><MapPin size={10} /> Default · {userLoc.city}</>}
-                          {result?.detectedMedicines[0]?.name && <span style={{ marginLeft: 8, fontWeight: 700 }}>"{result.detectedMedicines[0].name}"</span>}
+                        <div style={{ fontSize: 11, color: "#888", fontWeight: 600 }}>
+                          Analyzed {ranked.length} pharmacies nearby
                         </div>
                       </div>
-                      <button
-                        onClick={() => setShowPharmacies(false)}
-                        style={{ background: "none", border: "2px solid #111", padding: "4px 8px", cursor: "pointer", fontFamily: "inherit", fontSize: 11, fontWeight: 700, color: "#111" }}
-                      >
-                        Hide ↑
-                      </button>
-                    </div>
 
-                    {/* Map + Cards layout */}
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 340px", height: 480 }}>
-                      {/* Map — always mounted once pharmacies load; loading overlay layered on top */}
-                      <div style={{ borderRight: "2.5px solid #111", position: "relative", height: 480, overflow: "hidden" }}>
-                        {/* Always render the map if we have pharmacies (or show loading overlay) */}
-                        {pharmacies.length > 0 ? (
-                          <>
-                            <InlineLeafletMap
-                              pharmacies={pharmacies}
-                              selectedId={selectedPharmacyId}
-                              routeTarget={routeTarget}
-                              userLoc={userLoc}
-                              onSelect={id => setSelectedPharmacyId(prev => prev === id ? null : id)}
-                            />
-                            {pharmacyLoading && (
-                              <div style={{
-                                position: "absolute", inset: 0, background: "rgba(255,255,255,0.75)",
-                                display: "flex", alignItems: "center", justifyContent: "center",
-                                flexDirection: "column", gap: 10, zIndex: 999,
-                              }}>
-                                <Loader size={22} style={{ animation: "spin 1s linear infinite" }} />
-                                <div style={{ fontSize: 13, fontWeight: 600, color: "#555" }}>Refreshing…</div>
+                      {/* ── Winner card ── */}
+                      <div style={{
+                        border: "3px solid #111", background: "#fff",
+                        boxShadow: "6px 6px 0 #FACC15",
+                        position: "relative", overflow: "hidden",
+                        animation: "slideUp 0.4s ease",
+                        marginBottom: 16,
+                      }}>
+                        {/* Glow */}
+                        <div style={{
+                          position: "absolute", inset: -6, zIndex: 0,
+                          background: "rgba(250,204,21,0.12)",
+                          animation: "glowPulse 2.5s ease-in-out infinite",
+                          pointerEvents: "none",
+                        }} />
+
+                        {/* Ribbon */}
+                        <div style={{
+                          background: "#FACC15", borderBottom: "2.5px solid #111",
+                          padding: "12px 20px",
+                          display: "flex", alignItems: "center", justifyContent: "space-between",
+                          flexWrap: "wrap", gap: 8, position: "relative", zIndex: 1,
+                        }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <Trophy size={18} color="#111" />
+                            <span style={{ fontSize: 14, fontWeight: 900, color: "#111" }}>#1 Best Pharmacy for Your Prescription</span>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <div style={{
+                              padding: "3px 10px", background: "#111", color: "#FACC15",
+                              border: "1.5px solid #111", fontSize: 11, fontWeight: 800,
+                              display: "flex", alignItems: "center", gap: 4,
+                            }}>
+                              <Sparkles size={10} /> {ai.confidence}% confidence
+                            </div>
+                            <div style={{
+                              padding: "3px 10px", background: "#00C853", color: "#111",
+                              border: "1.5px solid #111", fontSize: 11, fontWeight: 800,
+                            }}>
+                              AI Score: {Math.round((winner.aiScore ?? 0) * 100)}/100
+                            </div>
+                          </div>
+                        </div>
+
+                        <div style={{ padding: "24px 24px 20px", position: "relative", zIndex: 1 }}>
+                          {/* Pharmacy identity */}
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: 16, marginBottom: 20 }}>
+                            <div style={{
+                              width: 56, height: 56, background: winnerColor,
+                              border: "3px solid #111", display: "flex", alignItems: "center",
+                              justifyContent: "center", color: "#fff", fontSize: 20, fontWeight: 900,
+                              flexShrink: 0, boxShadow: "3px 3px 0 #111",
+                            }}>
+                              {winner.pharmacyName.charAt(0)}
+                            </div>
+                            <div style={{ flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 22, fontWeight: 900, color: "#111", letterSpacing: "-0.03em" }}>
+                                  {winner.pharmacyName}
+                                </span>
+                                {winner.isVerified && (
+                                  <span style={{ display: "flex", alignItems: "center", gap: 3, padding: "2px 7px", background: "#EFF6FF", border: "1.5px solid #3B82F6", fontSize: 10, fontWeight: 800, color: "#1D4ED8" }}>
+                                    <BadgeCheck size={10} /> Verified
+                                  </span>
+                                )}
+                                {winner.isPartner && (
+                                  <span style={{ padding: "2px 7px", background: "#F0FFF4", border: "1.5px solid #00C853", fontSize: 10, fontWeight: 800, color: "#00A041" }}>Partner</span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 12, color: "#777", marginTop: 3 }}>
+                                {winner.pharmacyAddress || `${winner.distance} km from you`}
+                              </div>
+                              <div style={{ display: "flex", gap: 10, marginTop: 6, flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                                  <Navigation size={10} /> {winner.distance} km
+                                </span>
+                                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                                  <Clock size={10} /> {winnerEta} mins delivery
+                                </span>
+                                <span style={{ fontSize: 11, color: "#555", display: "flex", alignItems: "center", gap: 3, fontWeight: 600 }}>
+                                  <Star size={10} fill="#FACC15" stroke="#999" strokeWidth={1.5} /> {winner.pharmacyRating}
+                                </span>
+                                <span style={{ fontSize: 11, padding: "1px 7px", background: winner.openNow ? "#F0FFF4" : "#FEF2F2", color: winner.openNow ? "#00A041" : "#DC2626", border: `1.5px solid ${winner.openNow ? "#00C853" : "#EF4444"}`, fontWeight: 700 }}>
+                                  {winner.openNow ? "OPEN" : "CLOSED"}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Key metrics grid */}
+                          <div style={{
+                            display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+                            gap: 12, marginBottom: 20,
+                          }}>
+                            {/* Medicines available */}
+                            <div style={{ padding: "14px 16px", background: "#F0FFF4", border: "2px solid #00C853", textAlign: "center" }}>
+                              <div style={{ fontSize: 10, fontWeight: 700, color: "#00A041", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Medicines</div>
+                              <div style={{ fontSize: 22, fontWeight: 900, color: "#111", lineHeight: 1 }}>
+                                {matchCount}<span style={{ fontSize: 13, color: "#555" }}>/{medicines.length}</span>
+                              </div>
+                              <div style={{ fontSize: 10, color: "#00A041", fontWeight: 700, marginTop: 3 }}>
+                                {missingCount === 0 ? "✔ All available" : `${missingCount} missing`}
+                              </div>
+                            </div>
+
+                            {/* Total price */}
+                            <div style={{ padding: "14px 16px", background: "#FFFBEB", border: "2px solid #FACC15", textAlign: "center" }}>
+                              <div style={{ fontSize: 10, fontWeight: 700, color: "#92400E", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Total Price</div>
+                              <div style={{ fontSize: 22, fontWeight: 900, color: "#111", lineHeight: 1 }}>₹{winner.price}</div>
+                              {(winner.savingsFromMax ?? 0) > 0 && (
+                                <div style={{ fontSize: 10, color: "#00A041", fontWeight: 700, marginTop: 3 }}>Save ₹{winner.savingsFromMax}</div>
+                              )}
+                            </div>
+
+                            {/* Delivery */}
+                            <div style={{ padding: "14px 16px", background: "#EFF6FF", border: "2px solid #3B82F6", textAlign: "center" }}>
+                              <div style={{ fontSize: 10, fontWeight: 700, color: "#1D4ED8", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Delivery</div>
+                              <div style={{ fontSize: 22, fontWeight: 900, color: "#111", lineHeight: 1 }}>{winnerEta}<span style={{ fontSize: 12, color: "#555" }}>m</span></div>
+                              <div style={{ fontSize: 10, color: "#1D4ED8", fontWeight: 700, marginTop: 3 }}>mins ETA</div>
+                            </div>
+
+                            {/* Generic savings */}
+                            {ai.genericSavings > 0 && (
+                              <div style={{ padding: "14px 16px", background: "#F0FFF4", border: "2px solid #00C853", textAlign: "center" }}>
+                                <div style={{ fontSize: 10, fontWeight: 700, color: "#00A041", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Extra Savings</div>
+                                <div style={{ fontSize: 22, fontWeight: 900, color: "#00C853", lineHeight: 1 }}>₹{ai.genericSavings}</div>
+                                <div style={{ fontSize: 10, color: "#00A041", fontWeight: 700, marginTop: 3 }}>with generics</div>
                               </div>
                             )}
-                          </>
-                        ) : pharmacyLoading ? (
-                          <div style={{ height: 480, display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: 12, background: "#f8f8f8" }}>
-                            <div style={{ position: "relative", width: 50, height: 50 }}>
-                              <div style={{ position: "absolute", inset: 0, border: "3px solid #e5e7eb", borderRadius: "50%" }} />
-                              <div style={{ position: "absolute", inset: 0, border: "3px solid transparent", borderTopColor: "#2563EB", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
+                          </div>
+
+                          {/* Why AI picked this */}
+                          <div style={{
+                            padding: "14px 16px", background: "#111",
+                            border: "2px solid #111", marginBottom: 20,
+                          }}>
+                            <div style={{ fontSize: 10, fontWeight: 800, color: "#FACC15", textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 8 }}>
+                              Why AI selected this pharmacy
                             </div>
-                            <div style={{ fontSize: 13, fontWeight: 700, color: "#333" }}>Locating pharmacies…</div>
-                            <div style={{ fontSize: 11, color: "#888" }}>Checking stock near you</div>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                              {ai.reasons.slice(0, 4).map((r, i) => (
+                                <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#fff", fontWeight: 600 }}>
+                                  <CheckCircle size={12} color="#00C853" /> {r}
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                        ) : (
-                          <div style={{ height: 480, display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: 10, background: "#f8f8f8" }}>
-                            <MapPin size={32} color="#ccc" />
-                            <div style={{ fontSize: 13, color: "#aaa" }}>No pharmacies found</div>
+
+                          {/* Missing medicines alert */}
+                          {missingCount > 0 && (
+                            <div style={{
+                              padding: "12px 16px", background: "#FFFBEB",
+                              border: "2px solid #F59E0B", marginBottom: 20,
+                              display: "flex", alignItems: "flex-start", gap: 10,
+                            }}>
+                              <AlertTriangle size={14} color="#F59E0B" style={{ flexShrink: 0, marginTop: 1 }} />
+                              <div>
+                                <div style={{ fontSize: 12, fontWeight: 800, color: "#92400E", marginBottom: 4 }}>
+                                  {missingCount} medicine{missingCount > 1 ? "s" : ""} may need to be sourced separately
+                                </div>
+                                <div style={{ fontSize: 11, color: "#92400E" }}>
+                                  Check "Other Options" below for a pharmacy that carries the full set.
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Map — winner + user + route */}
+                          <div style={{
+                            border: "2.5px solid #111", overflow: "hidden",
+                            height: 300, position: "relative", marginBottom: 20,
+                          }}>
+                            <InlineLeafletMap
+                              pharmacies={[winner]}
+                              selectedId={winner.id}
+                              routeTarget={routeTarget ?? winner}
+                              userLoc={userLoc}
+                              onSelect={() => {}}
+                            />
+                            {/* View other pharmacies toggle on map */}
+                            <button
+                              onClick={() => setShowOtherPharm(v => !v)}
+                              style={{
+                                position: "absolute", bottom: 12, left: 12, zIndex: 1000,
+                                display: "flex", alignItems: "center", gap: 5,
+                                padding: "7px 14px", background: "#fff", color: "#111",
+                                border: "2px solid #111", boxShadow: "3px 3px 0 #111",
+                                fontSize: 11, fontWeight: 700, fontFamily: "inherit", cursor: "pointer",
+                              }}
+                            >
+                              <MapPin size={11} /> View Other Pharmacies
+                            </button>
                           </div>
-                        )}
+
+                          {/* Order Done state */}
+                          {orderDone ? (
+                            <div style={{
+                              padding: "20px 24px", background: "#F0FFF4",
+                              border: "2.5px solid #00C853", boxShadow: "4px 4px 0 #00C853",
+                              textAlign: "center",
+                            }}>
+                              <CheckCircle size={32} color="#00C853" style={{ display: "block", margin: "0 auto 10px" }} />
+                              <div style={{ fontSize: 16, fontWeight: 900, color: "#111", marginBottom: 4 }}>Order Placed!</div>
+                              <div style={{ fontSize: 12, color: "#555" }}>
+                                {winner.pharmacyName} has received your prescription. Delivery in ~{winnerEta} mins.
+                              </div>
+                            </div>
+                          ) : (
+                            /* Buy CTA */
+                            <button
+                              onClick={() => handlePlaceOrder(winner)}
+                              disabled={orderPlacing}
+                              style={{
+                                width: "100%", padding: "16px 0",
+                                background: orderPlacing ? "#555" : "#00C853", color: "#111",
+                                border: "2.5px solid #111", boxShadow: "5px 5px 0 #111",
+                                fontSize: 16, fontWeight: 900, cursor: orderPlacing ? "wait" : "pointer",
+                                fontFamily: "inherit", display: "flex", alignItems: "center",
+                                justifyContent: "center", gap: 10, transition: "all 0.13s",
+                                letterSpacing: "-0.01em",
+                              }}
+                              onMouseOver={e => { if (!orderPlacing) { const el = e.currentTarget as HTMLElement; el.style.transform = "translate(-2px,-2px)"; el.style.boxShadow = "7px 7px 0 #111"; } }}
+                              onMouseOut={e => { const el = e.currentTarget as HTMLElement; el.style.transform = ""; el.style.boxShadow = "5px 5px 0 #111"; }}
+                            >
+                              {orderPlacing
+                                ? <><Loader size={16} style={{ animation: "spin 1s linear infinite" }} /> Placing Order…</>
+                                : <><ShoppingCart size={18} /> Buy Complete Prescription · ₹{winner.price}</>
+                              }
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      {/* Cards */}
-                      <div style={{ overflowY: "auto", maxHeight: 480, display: "flex", flexDirection: "column", gap: 0 }}>
-                        {pharmacyLoading ? (
-                          [0,1,2].map(i => (
-                            <div key={i} style={{ padding: "16px 18px", border: "none", borderBottom: "2px solid #e5e7eb", background: "#fff", display: "flex", gap: 12, alignItems: "center" }}>
-                              <div style={{ width: 36, height: 36, background: "#f0f0f0", animation: "shimmer 1.4s infinite" }} />
-                              <div style={{ flex: 1 }}>
-                                <div style={{ height: 13, width: "45%", background: "#f0f0f0", marginBottom: 7, animation: "shimmer 1.4s infinite" }} />
-                                <div style={{ height: 10, width: "65%", background: "#f5f5f5", animation: "shimmer 1.4s infinite" }} />
+                      {/* ── Other Options ── */}
+                      {otherPharm.length > 0 && (
+                        <div style={{ border: "2.5px solid #111", boxShadow: "4px 4px 0 #111", background: "#fff" }}>
+                          <button
+                            onClick={() => setShowOtherPharm(v => !v)}
+                            style={{
+                              width: "100%", padding: "14px 18px",
+                              background: showOtherPharm ? "#111" : "#F9FAFB",
+                              border: "none", cursor: "pointer", fontFamily: "inherit",
+                              display: "flex", alignItems: "center", justifyContent: "space-between",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <MapPin size={14} color={showOtherPharm ? "#FACC15" : "#111"} />
+                              <span style={{ fontSize: 13, fontWeight: 800, color: showOtherPharm ? "#fff" : "#111" }}>
+                                Other Options Nearby
+                              </span>
+                              <span style={{
+                                fontSize: 10, fontWeight: 800, padding: "2px 7px",
+                                background: showOtherPharm ? "#FACC15" : "#E5E7EB",
+                                color: "#111", border: "1.5px solid #111",
+                              }}>
+                                {otherPharm.length}
+                              </span>
+                            </div>
+                            {showOtherPharm ? <ChevronUp size={16} color="#fff" /> : <ChevronDown size={16} color="#111" />}
+                          </button>
+
+                          {showOtherPharm && (
+                            <div>
+                              {/* Map showing all pharmacies */}
+                              <div style={{ height: 280, border: "none", borderBottom: "2px solid #111", position: "relative" }}>
+                                <InlineLeafletMap
+                                  pharmacies={ranked}
+                                  selectedId={selectedPharmId}
+                                  routeTarget={routeTarget}
+                                  userLoc={userLoc}
+                                  onSelect={id => setSelectedPharmId(prev => prev === id ? null : id)}
+                                />
+                                {routeTarget && (
+                                  <button
+                                    onClick={() => setRouteTarget(null)}
+                                    style={{
+                                      position: "absolute", top: 10, right: 10, zIndex: 1000,
+                                      display: "flex", alignItems: "center", gap: 5,
+                                      padding: "7px 12px", background: "#111", color: "#fff",
+                                      border: "2px solid #111", boxShadow: "3px 3px 0 rgba(0,0,0,0.3)",
+                                      fontSize: 11, fontWeight: 700, fontFamily: "inherit", cursor: "pointer",
+                                    }}
+                                    onMouseOver={e => { (e.currentTarget as HTMLButtonElement).style.background = "#333"; }}
+                                    onMouseOut={e => { (e.currentTarget as HTMLButtonElement).style.background = "#111"; }}
+                                  >
+                                    <X size={12} /> Unroute
+                                  </button>
+                                )}
                               </div>
-                              <div style={{ width: 50, height: 28, background: "#f0f0f0", animation: "shimmer 1.4s infinite" }} />
+                              {/* Pharmacy cards */}
+                              <div style={{ display: "flex", flexDirection: "column" }}>
+                                {otherPharm.map((p, i) => (
+                                  <div key={p.id} style={{ borderBottom: i < otherPharm.length - 1 ? "2px solid #e5e7eb" : "none" }}>
+                                    <InlinePharmacyCard
+                                      p={p} rank={i + 1}
+                                      onSelect={id => setSelectedPharmId(prev => prev === id ? null : id)}
+                                      onRoute={ph => {
+                                        setRouteTarget(prev => prev?.id === ph.id ? null : ph);
+                                        setSelectedPharmId(ph.id);
+                                      }}
+                                      isSelected={selectedPharmId === p.id}
+                                      isRouteActive={routeTarget?.id === p.id}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
                             </div>
-                          ))
-                        ) : pharmacies.length > 0 ? (
-                          pharmacies.map((p, i) => (
-                            <div key={p.id} style={{ borderBottom: "2px solid #e5e7eb" }}>
-                              <InlinePharmacyCard
-                                p={p} rank={i}
-                                onSelect={id => setSelectedPharmacyId(prev => prev === id ? null : id)}
-                                onRoute={ph => { setRouteTarget(prev => prev?.id === ph.id ? null : ph); setSelectedPharmacyId(ph.id); }}
-                                isSelected={selectedPharmacyId === p.id}
-                                isRouteActive={routeTarget?.id === p.id}
-                              />
-                            </div>
-                          ))
-                        ) : (
-                          <div style={{ padding: 32, textAlign: "center", color: "#aaa", fontSize: 13 }}>
-                            No results. Try searching on <Link href="/compare" style={{ color: "#111", fontWeight: 700 }}>Compare page</Link>.
-                          </div>
-                        )}
-                      </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -2296,8 +2633,12 @@ export default function UploadPage() {
       <style>{`
         @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
         @keyframes slide-up { from { opacity: 0; transform: translateY(16px) } to { opacity: 1; transform: none } }
+        @keyframes slideUp { from { opacity: 0; transform: translateY(20px) } to { opacity: 1; transform: none } }
         @keyframes livepulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
         @keyframes shimmer { 0%,100%{opacity:1} 50%{opacity:0.45} }
+        @keyframes glowPulse { 0%,100%{opacity:0.5} 50%{opacity:1} }
+        @keyframes aiPulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.7;transform:scale(1.1)} }
+        @keyframes bounce { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-4px)} }
       `}</style>
     </div>
   );
